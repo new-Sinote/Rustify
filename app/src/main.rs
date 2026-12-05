@@ -35,10 +35,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, FindWindowW, GetWindowLongW, MessageBoxW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, MB_ICONINFORMATION,
-    MB_ICONERROR, MB_OK, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    AdjustWindowRectEx, AllowSetForegroundWindow, FindWindowW, GetWindowLongW, MessageBoxW,
+    PostMessageW, RegisterWindowMessageW, SetWindowLongW, SetWindowPos, ASFW_ANY, GWL_EXSTYLE,
+    GWL_STYLE, MB_ICONINFORMATION, MB_ICONERROR, MB_OK, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_STYLECHANGING, WS_CAPTION,
 };
 use wry::{
@@ -429,6 +429,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Keep the native resize border and shadow, but remove the Windows caption so the
     // WebView title bar is the only chrome the user sees.
     strip_caption(&window);
+    listen_for_show(&window, proxy.clone());
     correct_client_size(&window, saved_width, saved_height);
 
     let mut context = WebContext::new(Some(data_dir.join("WebView2")));
@@ -707,9 +708,8 @@ fn acquire_single_instance() -> bool {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("Rustify")) {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        let _ = PostMessageW(Some(hwnd), show_message(), WPARAM(0), LPARAM(0));
                     }
                     let _ = handle;
                     false
@@ -894,6 +894,35 @@ unsafe extern "system" fn keep_frameless(
         style.styleNew &= !(WS_CAPTION.0);
     }
     DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+fn show_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Rustify.Show")) })
+}
+
+unsafe extern "system" fn show_requested(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    if message == show_message() {
+        let proxy = &*(data as *const EventLoopProxy<UserEvent>);
+        let _ = proxy.send_event(UserEvent::Show);
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+fn listen_for_show(window: &Window, proxy: EventLoopProxy<UserEvent>) {
+    let hwnd = HWND(window.hwnd() as _);
+    let data = Box::into_raw(Box::new(proxy)) as usize;
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(show_requested), 2, data);
+    }
 }
 
 fn strip_caption(window: &Window) {
