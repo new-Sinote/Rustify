@@ -1,6 +1,6 @@
 [package]
 name = "rustify"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Security-hardened native Windows host for the official Spotify Web Player"
 license = "MIT"

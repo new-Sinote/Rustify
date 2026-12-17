@@ -47,7 +47,7 @@ use wry::{
 };
 
 const APP_NAME: &str = "Rustify Hardened";
-const APP_VERSION: &str = "0.3.1";
+const APP_VERSION: &str = "0.3.2";
 const UBLOCK_VERSION: &str = "2026.1124.1811";
 const START_URL: &str = "https://open.spotify.com/";
 const BAR_HEIGHT: f64 = 40.0;
@@ -64,7 +64,9 @@ static LOG: OnceLock<Mutex<fs::File>> = OnceLock::new();
 const HIDE_UPSELLS_JS: &str = r#"
 (function () {
   var css = '[data-testid="global-nav-bar"] button[data-testid="upgrade-button"],' +
-            '[data-testid="global-nav-bar"] a[href="/download"]{display:none !important}';
+            '[data-testid="global-nav-bar"] a[href="/download"],' +
+            '[data-testid="upgrade-banner"],' +
+            '[aria-label="Upgrade bar"]{display:none !important}';
   function apply() {
     if (!document.head) return;
     if (document.getElementById('rustify-hide-upsells')) return;
@@ -73,10 +75,40 @@ const HIDE_UPSELLS_JS: &str = r#"
     el.textContent = css;
     document.head.appendChild(el);
   }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', apply, { once: true });
-  } else {
+  // Premium upsell modals ("Last chance: Get your first 3 months of
+  // Premium...") are not covered by CSS selectors. Detect a dialog whose
+  // text is a Premium offer and click its own Dismiss button, so Spotify
+  // closes it cleanly instead of us hiding overlay DOM behind its back.
+  function dismissUpsell() {
+    var dialogs = document.querySelectorAll('[role="dialog"], .ReactModal__Content');
+    for (var i = 0; i < dialogs.length; i++) {
+      var text = dialogs[i].textContent || '';
+      if (!/premium/i.test(text)) continue;
+      if (!/(get|try|months? of|upgrade to) premium/i.test(text) &&
+          !/premium for/i.test(text)) continue;
+      var buttons = dialogs[i].querySelectorAll('button');
+      for (var j = 0; j < buttons.length; j++) {
+        if (/^dismiss$/i.test((buttons[j].textContent || '').trim())) {
+          buttons[j].click();
+          return;
+        }
+      }
+    }
+  }
+  function start() {
     apply();
+    dismissUpsell();
+    var pending = false;
+    new MutationObserver(function () {
+      if (pending) return;
+      pending = true;
+      setTimeout(function () { pending = false; dismissUpsell(); }, 300);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
   }
 })();
 "#;
@@ -945,6 +977,10 @@ fn is_allowed_host(host: Option<&str>) -> bool {
             | Some("www.spotify.com")
             | Some("spotify.com")
             | Some("challenges.cloudflare.com")
+            // Google sign-in only: the exact accounts host, nothing else
+            // under google.com. Popups stay denied, so the OAuth flow has
+            // to complete as same-window redirects.
+            | Some("accounts.google.com")
     )
 }
 

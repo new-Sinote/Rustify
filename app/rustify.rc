@@ -4,8 +4,8 @@ IDI_ICON1 ICON "assets/rustify.ico"
 1 24 "rustify.exe.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,3,2,0
+PRODUCTVERSION 0,3,2,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -15,12 +15,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Rifky-AmongUs and Rustify contributors"
       VALUE "FileDescription", "Rustify Hardened"
-      VALUE "FileVersion", "0.3.1"
+      VALUE "FileVersion", "0.3.2"
       VALUE "InternalName", "rustify"
       VALUE "LegalCopyright", "MIT licensed"
       VALUE "OriginalFilename", "rustify.exe"
       VALUE "ProductName", "Rustify Hardened"
-      VALUE "ProductVersion", "0.3.1"
+      VALUE "ProductVersion", "0.3.2"
     END
   END
   BLOCK "VarFileInfo"

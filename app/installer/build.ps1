@@ -51,7 +51,7 @@ if (-not $Makensis -or -not (Test-Path $Makensis)) {
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$setup = Join-Path $distDir "Rustify-Hardened-0.3.1-x64-setup.exe"
+$setup = Join-Path $distDir "Rustify-Hardened-0.3.2-x64-setup.exe"
 if (Test-Path $setup) { Remove-Item $setup -Force }
 
 Push-Location (Join-Path $appDir "installer")
