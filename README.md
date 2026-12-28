@@ -331,9 +331,9 @@ The MIT licence applies to Rustify's original application code; it does not repl
 ## Special thanks
 
 <p align="center">
-  <a href="https://github.com/mreclick"><img src="https://github.com/mreclick.png?size=128" width="80" alt="mreclick avatar"></a>
+  <a href="https://github.com/mreclick"><img src="https://github.com/mreclick.png?size=128" width="80" style="border-radius:50%" alt="mreclick avatar"></a>
   &nbsp;&nbsp;
-  <a href="https://github.com/Rifky-AmongUs"><img src="https://github.com/Rifky-AmongUs.png?size=128" width="80" alt="Rifky-AmongUs avatar"></a>
+  <a href="https://github.com/Rifky-AmongUs"><img src="https://github.com/Rifky-AmongUs.png?size=128" width="80" style="border-radius:50%" alt="Rifky-AmongUs avatar"></a>
 </p>
 
 <p align="center">
