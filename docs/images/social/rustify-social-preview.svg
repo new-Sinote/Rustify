@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
-  <title id="title">Rustify — Spotify Web Player for Windows</title>
+﻿<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">Rustify â€” Spotify Web Player for Windows</title>
   <desc id="desc">A dark banner for Rustify: Spotify's web player in a small native Windows app. Real screenshot on the right.</desc>
   <defs>
     <clipPath id="shotClip"><rect x="0" y="0" width="560" height="288" rx="10"/></clipPath>
@@ -22,20 +22,20 @@
       <rect x="24" y="16" width="7" height="34" rx="3.5"/>
       <rect x="34" y="23" width="7" height="27" rx="3.5"/>
     </g>
-    <text x="66" y="38" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="34" font-weight="700">Rustify</text>
+    <text x="66" y="38" fill="#ffffff" font-family="Inter" font-size="34" font-weight="700">Rustify</text>
   </g>
 
-  <text x="64" y="196" fill="#f2f2f2" font-family="Segoe UI, Arial, sans-serif" font-size="52" font-weight="700">Spotify, in its</text>
-  <text x="64" y="258" fill="#f2f2f2" font-family="Segoe UI, Arial, sans-serif" font-size="52" font-weight="700">own window.</text>
+  <text x="64" y="196" fill="#f2f2f2" font-family="Inter" font-size="52" font-weight="700">Spotify, in its</text>
+  <text x="64" y="258" fill="#f2f2f2" font-family="Inter" font-size="52" font-weight="700">own window.</text>
 
   <rect x="64" y="282" width="56" height="4" fill="#1ed760"/>
 
-  <text x="64" y="330" fill="#a7a7a7" font-family="Segoe UI, Arial, sans-serif" font-size="21">The official Spotify Web Player in a small</text>
-  <text x="64" y="360" fill="#a7a7a7" font-family="Segoe UI, Arial, sans-serif" font-size="21">native Windows app. Tray playback,</text>
-  <text x="64" y="390" fill="#a7a7a7" font-family="Segoe UI, Arial, sans-serif" font-size="21">custom caption, bundled ad blocking.</text>
+  <text x="64" y="330" fill="#a7a7a7" font-family="Inter" font-size="21">The official Spotify Web Player in a small</text>
+  <text x="64" y="360" fill="#a7a7a7" font-family="Inter" font-size="21">native Windows app. Tray playback,</text>
+  <text x="64" y="390" fill="#a7a7a7" font-family="Inter" font-size="21">custom caption, bundled ad blocking.</text>
 
   <!-- Quiet footer line, no badge row -->
-  <text x="64" y="568" fill="#6a6a6a" font-family="Segoe UI, Arial, sans-serif" font-size="16">Rust + WebView2 · Windows 10/11 · No telemetry</text>
+  <text x="64" y="568" fill="#6a6a6a" font-family="Inter" font-size="16">Rust + WebView2 Â· Windows 10/11 Â· No telemetry</text>
 
   <!-- Right: the real product (screenshot), gently tilted -->
   <g transform="translate(640 150) rotate(-2 280 144)" filter="url(#shotShadow)">
