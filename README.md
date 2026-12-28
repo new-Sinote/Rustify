@@ -328,6 +328,20 @@ The MIT licence applies to Rustify's original application code; it does not repl
 
 ---
 
+## Special thanks
+
+<p align="center">
+  <a href="https://github.com/mreclick"><img src="https://github.com/mreclick.png?size=96" width="72" alt="mreclick"></a>
+  <a href="https://github.com/Rifky-AmongUs"><img src="https://github.com/Rifky-AmongUs.png?size=96" width="72" alt="Rifky-AmongUs"></a>
+</p>
+
+<p align="center">
+  <strong>Huge thanks to <a href="https://github.com/mreclick">@mreclick</a> ([Rustify-Reworked](https://github.com/mreclick/Rustify-Reworked)) and <a href="https://github.com/Rifky-AmongUs">@Rifky-AmongUs</a> ([Rustify-Hardened](https://github.com/Rifky-AmongUs/Rustify-Hardened)).</strong><br>
+  Their work really motivated this project — the rewrite, hardening, and polish in v0.4.0 stand on their shoulders. Thank you both!
+</p>
+
+---
+
 <p align="center">
   <strong>Built with Rust. Made for Windows. Powered by Spotify.</strong>
 </p>
