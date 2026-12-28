@@ -331,13 +331,15 @@ The MIT licence applies to Rustify's original application code; it does not repl
 ## Special thanks
 
 <p align="center">
-  <a href="https://github.com/mreclick"><img src="https://github.com/mreclick.png?size=96" width="72" alt="mreclick"></a>
-  <a href="https://github.com/Rifky-AmongUs"><img src="https://github.com/Rifky-AmongUs.png?size=96" width="72" alt="Rifky-AmongUs"></a>
+  <a href="https://github.com/mreclick"><img src="https://github.com/mreclick.png?size=128" width="80" alt="mreclick avatar"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/Rifky-AmongUs"><img src="https://github.com/Rifky-AmongUs.png?size=128" width="80" alt="Rifky-AmongUs avatar"></a>
 </p>
 
 <p align="center">
-  <strong>Huge thanks to <a href="https://github.com/mreclick">@mreclick</a> ([Rustify-Reworked](https://github.com/mreclick/Rustify-Reworked)) and <a href="https://github.com/Rifky-AmongUs">@Rifky-AmongUs</a> ([Rustify-Hardened](https://github.com/Rifky-AmongUs/Rustify-Hardened)).</strong><br>
-  Their work really motivated this project — the rewrite, hardening, and polish in v0.4.0 stand on their shoulders. Thank you both!
+  <strong>Huge thanks to <a href="https://github.com/mreclick">@mreclick</a> and <a href="https://github.com/Rifky-AmongUs">@Rifky-AmongUs</a> —</strong><br>
+  creators of <a href="https://github.com/mreclick/Rustify-Reworked">Rustify-Reworked</a> and <a href="https://github.com/Rifky-AmongUs/Rustify-Hardened">Rustify-Hardened</a>.<br>
+  Their work really motivated this project. The rewrite, hardening, and polish in v0.4.0 stand on their shoulders. Thank you both!
 </p>
 
 ---
