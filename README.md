@@ -25,8 +25,8 @@
   <a href="https://github.com/new-Sinote/Rustify/releases/latest">
     <img src="https://img.shields.io/github/v/release/new-Sinote/Rustify?style=for-the-badge&label=Download%20for%20Windows&logo=windows&logoColor=white&color=1ed760" alt="Download the latest Rustify release">
   </a>
-  <a href="https://github.com/new-Sinote/Rustify">
-    <img src="https://img.shields.io/badge/View%20source-GitHub-181717?style=for-the-badge&logo=github&logoColor=white" alt="View source on GitHub">
+  <a href="https://www.scanrepo.dev/scan/github/new-Sinote/Rustify">
+    <img src="https://img.shields.io/badge/Scan_with-ScanRepo-181717?style=for-the-badge&logo=github&logoColor=white" alt="Scan with ScanRepo">
   </a>
 </p>
 
