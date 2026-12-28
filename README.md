@@ -52,7 +52,7 @@ Rustify also includes **uBlock Origin Lite**, the official content-blocking exte
   <img src="docs/images/rustify-artist-page.jpg" width="100%" alt="Rustify showing Spotify Web Player home with the custom caption">
 </p>
 
-<p align="center"><sub>Rustify v0.4.0 — Spotify Web Player home with the custom caption (drag by the top bar; stock caption on login/OAuth pages).</sub></p>
+
 
 ## Why Rustify?
 
