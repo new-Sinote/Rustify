@@ -1238,11 +1238,16 @@ fn on_webview_ready(
             // cancelling a disallowed navigation is its purpose.
             let _ = unsafe { args.SetCancel(true) };
             let host = host_of(&uri);
-            logging::log(format!("nav blocked host={host} uri={uri}"));
-            let scheme = url::Url::parse(&uri)
-                .map(|u| u.scheme().to_string())
-                .unwrap_or_default();
-            if scheme == "http" || scheme == "https" {
+            // Log the host only, never the full URI (query strings can
+            // carry tokens). Only spotify.com hosts may leave the app
+            // for the default browser; every other blocked navigation
+            // is dropped instead of being handed to the shell. This
+            // also stops non-allowlisted OAuth redirect hops from
+            // hijacking sign-in into the external browser mid-flow
+            // (the Facebook login bug; policy ported from
+            // Rustify-Hardened).
+            logging::log(format!("nav blocked host={host}"));
+            if is_external_link_allowed(&uri) {
                 open_external(&uri);
             }
             Ok(())
@@ -1415,7 +1420,7 @@ fn on_webview_ready(
             // SAFETY: `args` is live for this callback; marking the
             // popup handled is what stops WebView2 opening a new window.
             let _ = unsafe { args.SetHandled(true) };
-            if is_navigation_allowed(&uri) {
+            if is_popup_inplace_allowed(&uri) {
                 if let Some(sender) = sender {
                     let target = HSTRING::from(uri.as_str());
                     // SAFETY: `sender` is the live source webview on
@@ -1424,6 +1429,13 @@ fn on_webview_ready(
                     // OAuth popups (Google/Apple/Facebook) working.
                     let _ = unsafe { sender.Navigate(&target) };
                 }
+            } else if uri == "about:blank" {
+                // window.open('about:blank')-first popup flows (OAuth
+                // sign-in, Document PiP/miniplayer) must never navigate
+                // the main view to about:blank: that destroyed the
+                // player page (black window) and stranded popup-based
+                // sign-ins. Blocked outright (Rustify-Hardened policy).
+                logging::log("popup_blocked=about_blank");
             } else {
                 logging::log(format!("popup blocked host={}", host_of(&uri)));
             }
@@ -1774,9 +1786,51 @@ pub fn is_navigation_allowed(url: &str) -> bool {
     }
 }
 
+/// Popup policy (ported from Rustify-Hardened): a popup may navigate
+/// the main view in place ONLY for https on an allowlisted host
+/// (OAuth sign-in popups). `about:blank` popups (window.open-first
+/// flows, Document Picture-in-Picture / Miniplayer) and
+/// `chrome-extension` popups are blocked: navigating the main view
+/// to about:blank destroys the player page (black window) and
+/// strands popup-based sign-ins on the provider page.
+pub fn is_popup_inplace_allowed(uri: &str) -> bool {
+    if uri == "about:blank" {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    match parsed.host_str() {
+        Some(host) => ALLOWED_HOSTS.contains(&host),
+        None => false,
+    }
+}
+
+/// External-link policy (ported from Rustify-Hardened): only
+/// `https://spotify.com` and its subdomains (default port, no
+/// userinfo) may open in the default browser. Everything else
+/// blocked stays blocked — never handed to ShellExecute.
+fn is_external_link_allowed(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .map(|u| {
+            u.scheme() == "https"
+                && u.username().is_empty()
+                && u.port().is_none()
+                && u.host_str()
+                    .is_some_and(|h| h == "spotify.com" || h.ends_with(".spotify.com"))
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_navigation_allowed, is_shell_message_source_allowed};
+    use super::{
+        is_external_link_allowed, is_navigation_allowed, is_popup_inplace_allowed,
+        is_shell_message_source_allowed,
+    };
 
     #[test]
     fn spotify_https_allowed() {
@@ -1799,6 +1853,38 @@ mod tests {
         assert!(is_navigation_allowed("https://m.facebook.com/"));
         assert!(is_navigation_allowed("https://web.facebook.com/"));
         assert!(is_navigation_allowed("https://graph.facebook.com/"));
+    }
+
+    #[test]
+    fn popup_oauth_inplace_allowed() {
+        assert!(is_popup_inplace_allowed("https://accounts.google.com/o/oauth2"));
+        assert!(is_popup_inplace_allowed("https://open.spotify.com/"));
+        assert!(is_popup_inplace_allowed(
+            "https://www.facebook.com/dialog/oauth?client_id=x"
+        ));
+    }
+
+    #[test]
+    fn popup_about_blank_and_others_blocked() {
+        // window.open('about:blank')-first flows must never navigate
+        // the main view (black window / stranded Facebook sign-in).
+        assert!(!is_popup_inplace_allowed("about:blank"));
+        assert!(!is_popup_inplace_allowed("chrome-extension://x"));
+        assert!(!is_popup_inplace_allowed("https://evil.com/"));
+        assert!(!is_popup_inplace_allowed("http://accounts.google.com/"));
+        assert!(!is_popup_inplace_allowed(""));
+        assert!(!is_popup_inplace_allowed("garbage"));
+    }
+
+    #[test]
+    fn external_links_spotify_only() {
+        assert!(is_external_link_allowed("https://spotify.com/download"));
+        assert!(is_external_link_allowed("https://www.spotify.com/premium"));
+        assert!(is_external_link_allowed("https://open.spotify.com/"));
+        assert!(!is_external_link_allowed("https://evil.com/"));
+        assert!(!is_external_link_allowed("https://spotify.com@evil.com/"));
+        assert!(!is_external_link_allowed("http://spotify.com/"));
+        assert!(!is_external_link_allowed("https://spotify.com:8443/"));
     }
 
     #[test]
