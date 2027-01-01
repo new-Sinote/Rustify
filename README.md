@@ -1,5 +1,11 @@
 <p align="center">
-  <img src="docs/images/social/rustify-social-preview.png" width="100%" alt="Rustify: Spotify, in its own window">
+  <img src="app/assets/icon-256.png" width="104" alt="Rustify app icon">
+</p>
+
+<h1 align="center">Rustify</h1>
+
+<p align="center">
+  <strong>Your music. Your desktop. Less overhead.</strong>
 </p>
 
 <p align="center">
