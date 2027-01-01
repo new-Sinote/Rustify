@@ -886,17 +886,21 @@ unsafe extern "system" fn signin_popup_wnd_proc(
         return LRESULT(1);
     }
     // SAFETY: GWLP_USERDATA is a valid index for any HWND during dispatch; zero means WM_NCCREATE has not stored a pointer yet.
+    // NOTE: Rc::into_raw returns a pointer to the Rc's CONTENTS
+    // (RefCell<HostInner>), not to the Rc itself — userdata must be
+    // typed as such (mis-typing it as *const Rc<..> dereferences
+    // garbage and crashes; caught live via the Google sign-in path).
     let inner_ptr =
-        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Rc<RefCell<HostInner>>;
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<HostInner>;
     if inner_ptr.is_null() {
         // SAFETY: standard default handling for OS-dispatched messages on a valid HWND.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: non-null userdata points to the Rc clone owned by this window (see fn docs); other messages borrow it for the call, only WM_DESTROY takes ownership back.
-    let inner_ref = unsafe { &*inner_ptr };
+    // SAFETY: non-null userdata points to the RefCell contents of the Rc clone owned by this window (see fn docs); other messages borrow it for the call, only WM_DESTROY takes ownership back.
+    let inner_cell = unsafe { &*inner_ptr };
     match msg {
         WM_SIZE => {
-            let controller = inner_ref
+            let controller = inner_cell
                 .borrow()
                 .popup
                 .as_ref()
@@ -913,15 +917,20 @@ unsafe extern "system" fn signin_popup_wnd_proc(
         WM_CLOSE => {
             // User clicked the popup's close button: tear down
             // (DestroyWindow inside reclaims the userdata Rc via
-            // WM_DESTROY), so nothing below may touch inner_ref.
-            teardown_signin_popup(inner_ref, "user_close");
+            // WM_DESTROY, hence ManuallyDrop here — we may borrow
+            // the Rc for the call but must not drop our view of it),
+            // so nothing below may touch the userdata pointer.
+            let inner_rc = std::mem::ManuallyDrop::new(unsafe {
+                Rc::from_raw(inner_ptr as *mut RefCell<HostInner>)
+            });
+            teardown_signin_popup(&inner_rc, "user_close");
             LRESULT(0)
         }
         WM_DESTROY => {
             // SAFETY: inner_ptr came from Rc::into_raw in
             // open_signin_popup and ownership returns here, once.
             let _reclaimed =
-                unsafe { Rc::from_raw(inner_ptr as *mut Rc<RefCell<HostInner>>) };
+                unsafe { Rc::from_raw(inner_ptr as *mut RefCell<HostInner>) };
             // SAFETY: standard default handling on a valid HWND.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
