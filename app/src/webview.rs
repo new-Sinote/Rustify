@@ -14,7 +14,9 @@
 //! borrow, and only then acts.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -24,14 +26,27 @@ use webview2_com::{
     PermissionRequestedEventHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler,
 };
-use windows::core::{Interface as _, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{w, Interface as _, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM, ERROR_CLASS_ALREADY_EXISTS,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsWindowVisible as IsWindowVisibleWin32,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+};
+use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, BLACK_BRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, LoadIconW, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW,
+    IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_NCCREATE,
+    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -248,6 +263,33 @@ struct HostInner {
     /// PIDs whose memory priority we lowered (hidden+paused); restored
     /// to NORMAL on wake. Empty when not lowered.
     lowered_pids: Vec<u32>,
+    /// Open OAuth sign-in popup window (second top-level window with
+    /// its own controller, same environment/profile). `None` normally.
+    popup: Option<PopupWindowState>,
+}
+
+/// Sign-in popup window state: a separate top-level window hosting
+/// its own WebView2 controller (same environment as the main view,
+/// so cookies/session are shared). Opened for OAuth provider
+/// sign-in popups (Facebook/Google/Apple); closed automatically
+/// when the provider redirects back to a Spotify host, handing the
+/// final URL to the main view. Handler objects/tokens are kept
+/// alive here for the popup's lifetime (same pattern as HostInner).
+#[allow(dead_code)]
+struct PopupWindowState {
+    hwnd: HWND,
+    controller: Option<ICoreWebView2Controller>,
+    webview: Option<ICoreWebView2>,
+    nav_starting_handler: Option<windows::core::IUnknown>,
+    nav_starting_token: i64,
+    nav_completed_handler: Option<windows::core::IUnknown>,
+    nav_completed_token: i64,
+    permission_handler: Option<windows::core::IUnknown>,
+    permission_token: i64,
+    new_window_handler: Option<windows::core::IUnknown>,
+    new_window_token: i64,
+    process_failed_handler: Option<windows::core::IUnknown>,
+    process_failed_token: i64,
 }
 
 const ENV_RECREATE_MAX_ATTEMPTS: u32 = 3;
@@ -344,6 +386,7 @@ impl WebViewHost {
             intentional_close: false,
             rebuild_in_flight: false,
             lowered_pids: Vec::new(),
+            popup: None,
         }));
 
         let options = CoreWebView2EnvironmentOptions::default();
@@ -743,6 +786,9 @@ impl WebViewHost {
 /// recovery and intentional hibernate. Borrow discipline: all state
 /// mutation happens in one borrow; `Close()` runs after it drops.
 fn teardown_webview(inner: &Rc<RefCell<HostInner>>, drop_env: bool) {
+    // The popup controller belongs to this environment: it must be
+    // closed (and its window destroyed) before the environment goes.
+    teardown_signin_popup(inner, "teardown");
     let old_controller = {
         let mut guard = inner.borrow_mut();
         let old = guard.controller.take();
@@ -773,6 +819,563 @@ fn teardown_webview(inner: &Rc<RefCell<HostInner>>, drop_env: bool) {
         // SAFETY: `old` is this host's live controller taken out of
         // `HostInner` above; closing releases the webview/browser.
         let _ = unsafe { old.Close() };
+    }
+}
+
+// ---------------------------------------------------------------------
+// Sign-in popup window: a dedicated top-level window (own WebView2
+// controller, same environment/profile as the main view) for OAuth
+// provider sign-in popups (Facebook/Google/Apple). The provider
+// login happens there — the player page underneath is never
+// replaced — and when the provider redirects back to a Spotify
+// host the popup closes itself and hands the final URL to the main
+// view. All on the STA thread, callback-driven like the main host.
+// ---------------------------------------------------------------------
+
+const SIGNIN_POPUP_CLASS_NAME: &str = "RustifySigninPopup";
+
+fn register_signin_popup_class(instance: HINSTANCE) -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        // SAFETY: IDC_ARROW/IDI_APPLICATION are shared system resources; None asks the system for them, and a null default is used if loading fails.
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        // SAFETY: BLACK_BRUSH is a system stock object (never deleted); wrapping its raw pointer as HBRUSH is a pure reinterpretation.
+        let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(signin_popup_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: cursor,
+            hbrBackground: brush,
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: w!("RustifySigninPopup"),
+        };
+        // SAFETY: `class` is fully initialized for the call and RegisterClassW copies it into system-owned storage.
+        let atom = unsafe { RegisterClassW(&class as *const WNDCLASSW) };
+        atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+    })
+}
+
+/// Window procedure for the sign-in popup. `lpCreateParams` is the
+/// `Rc<RefCell<HostInner>>` clone handed over via `Rc::into_raw` in
+/// `open_signin_popup`; ownership lives in `GWLP_USERDATA` until
+/// `WM_DESTROY` reclaims it with `Rc::from_raw` (exactly once).
+unsafe extern "system" fn signin_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        // SAFETY: for WM_NCCREATE the OS guarantees `lparam` points to a valid CREATESTRUCTW for this call; reading lpCreateParams is in bounds.
+        let create_params = unsafe { (*(lparam.0 as *const CREATESTRUCTW)).lpCreateParams };
+        if create_params.is_null() {
+            return LRESULT(0);
+        }
+        // SAFETY: GWLP_USERDATA is a valid slot on the window being created, and `create_params` is the into_raw Rc pointer from open_signin_popup.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create_params as isize);
+        }
+        return LRESULT(1);
+    }
+    // SAFETY: GWLP_USERDATA is a valid index for any HWND during dispatch; zero means WM_NCCREATE has not stored a pointer yet.
+    let inner_ptr =
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Rc<RefCell<HostInner>>;
+    if inner_ptr.is_null() {
+        // SAFETY: standard default handling for OS-dispatched messages on a valid HWND.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: non-null userdata points to the Rc clone owned by this window (see fn docs); other messages borrow it for the call, only WM_DESTROY takes ownership back.
+    let inner_ref = unsafe { &*inner_ptr };
+    match msg {
+        WM_SIZE => {
+            let controller = inner_ref
+                .borrow()
+                .popup
+                .as_ref()
+                .and_then(|p| p.controller.clone());
+            if let Some(controller) = controller {
+                let mut rect = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+                    // SAFETY: live popup controller on the STA thread; rect is a plain value.
+                    let _ = unsafe { controller.SetBounds(rect) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // User clicked the popup's close button: tear down
+            // (DestroyWindow inside reclaims the userdata Rc via
+            // WM_DESTROY), so nothing below may touch inner_ref.
+            teardown_signin_popup(inner_ref, "user_close");
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: inner_ptr came from Rc::into_raw in
+            // open_signin_popup and ownership returns here, once.
+            let _reclaimed =
+                unsafe { Rc::from_raw(inner_ptr as *mut Rc<RefCell<HostInner>>) };
+            // SAFETY: standard default handling on a valid HWND.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => {
+            // SAFETY: standard default handling on a valid HWND.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+/// Desired popup window rect centered on the main window (window
+/// coordinates, not client). Falls back to a sane default rect if
+/// the main window rect is unavailable.
+fn popup_window_rect(main_hwnd: HWND) -> (i32, i32, i32, i32) {
+    let mut main_rect = RECT::default();
+    let (mw, mh, mx, my) = if unsafe { GetWindowRect(main_hwnd, &mut main_rect) }.is_ok() {
+        (
+            (main_rect.right - main_rect.left).clamp(360, 1920),
+            (main_rect.bottom - main_rect.top).clamp(480, 1200),
+            main_rect.left,
+            main_rect.top,
+        )
+    } else {
+        (1024, 768, 0, 0)
+    };
+    let win_w = 520i32.min(mw);
+    let win_h = 700i32.min(mh);
+    let x = mx + ((mw - win_w) / 2).max(0);
+    let y = my + ((mh - win_h) / 2).max(0);
+    (x, y, win_w, win_h)
+}
+
+/// Open the dedicated sign-in popup window for an OAuth provider
+/// URL and navigate its own controller there. No-op (logged) if a
+/// popup is already open or the environment is gone. The popup
+/// closes itself via `complete_signin_popup` on return to Spotify,
+/// or via its close button / `teardown_signin_popup`.
+fn open_signin_popup(inner: &Rc<RefCell<HostInner>>, uri: &str) {
+    let (env, main_hwnd) = {
+        let guard = inner.borrow();
+        (guard.env.clone(), guard.hwnd)
+    };
+    let Some(env) = env else {
+        logging::log("popup_open_failed reason=no_env");
+        return;
+    };
+    if inner.borrow().popup.is_some() {
+        logging::log(format!("popup_already_open host={}", host_of(uri)));
+        return;
+    }
+    // SAFETY: null module asks for the current process handle; failure returns Err.
+    let module = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
+        Ok(m) => m,
+        Err(e) => {
+            logging::log(format!(
+                "popup_open_failed reason=module code={:#x}",
+                e.code().0
+            ));
+            return;
+        }
+    };
+    let instance = HINSTANCE::from(module);
+    if !register_signin_popup_class(instance) {
+        logging::log("popup_open_failed reason=register_class");
+        return;
+    }
+    let (x, y, w, h) = popup_window_rect(main_hwnd);
+    let style: WINDOW_STYLE =
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    // Title names the sign-in destination host, so it's always
+    // obvious where credentials are being typed.
+    let host = host_of(uri);
+    let title = if host == "unknown" {
+        "Sign in".to_string()
+    } else {
+        format!("Sign in — {host}")
+    };
+    let title_wide: Vec<u16> = title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Hand one Rc clone to the window (GWLP_USERDATA); reclaimed by
+    // the popup wnd-proc on WM_DESTROY, or below if creation fails.
+    let inner_ptr = Rc::into_raw(inner.clone());
+    // SAFETY: class/instance/title buffers are live locals for this synchronous call; inner_ptr outlives the window per the ownership note above.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("RustifySigninPopup"),
+            PCWSTR(title_wide.as_ptr()),
+            style,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(instance),
+            Some(inner_ptr as *const c_void),
+        )
+    };
+    let hwnd = match hwnd {
+        Ok(h) => h,
+        Err(e) => {
+            // SAFETY: creation failed, so no window owns inner_ptr; reclaim it here.
+            let _ = unsafe { Rc::from_raw(inner_ptr) };
+            logging::log(format!(
+                "popup_create_failed code={:#x}",
+                e.code().0
+            ));
+            return;
+        }
+    };
+    {
+        let mut guard = inner.borrow_mut();
+        if guard.popup.is_some() {
+            drop(guard);
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return;
+        }
+        guard.popup = Some(PopupWindowState {
+            hwnd,
+            controller: None,
+            webview: None,
+            nav_starting_handler: None,
+            nav_starting_token: 0,
+            nav_completed_handler: None,
+            nav_completed_token: 0,
+            permission_handler: None,
+            permission_token: 0,
+            new_window_handler: None,
+            new_window_token: 0,
+            process_failed_handler: None,
+            process_failed_token: 0,
+        });
+    }
+    // SAFETY: `hwnd` was just created above on this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    logging::log(format!("popup_opening host={host}"));
+
+    let ctrl_inner = inner.clone();
+    let nav_uri = uri.to_string();
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |error: windows::core::Result<()>, controller: Option<ICoreWebView2Controller>| {
+            if let Err(e) = error {
+                logging::log(format!(
+                    "popup_controller_failed code={:#x}",
+                    e.code().0
+                ));
+                teardown_signin_popup(&ctrl_inner, "controller_failed");
+                return Ok(());
+            }
+            let Some(controller) = controller else {
+                logging::log("popup_controller_failed code=0x0");
+                teardown_signin_popup(&ctrl_inner, "controller_failed");
+                return Ok(());
+            };
+            // Closed already (user X, teardown, hibernate) while
+            // creation was in flight: close the late controller.
+            let still_open = ctrl_inner
+                .borrow()
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.hwnd == hwnd);
+            if !still_open {
+                // SAFETY: just-created live controller on the STA thread.
+                let _ = unsafe { controller.Close() };
+                return Ok(());
+            }
+            {
+                let mut guard = ctrl_inner.borrow_mut();
+                if let Some(popup) = guard.popup.as_mut() {
+                    if popup.hwnd == hwnd {
+                        popup.controller = Some(controller.clone());
+                    }
+                }
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
+                // SAFETY: live controller on the STA thread; rect is a plain value.
+                let _ = unsafe { controller.SetBounds(rect) };
+            }
+            // SAFETY: the controller owns the core webview; reading it back is a synchronous getter on the STA thread.
+            match unsafe { controller.CoreWebView2() } {
+                Ok(webview) => {
+                    {
+                        let mut guard = ctrl_inner.borrow_mut();
+                        if let Some(popup) = guard.popup.as_mut() {
+                            if popup.hwnd == hwnd {
+                                popup.webview = Some(webview.clone());
+                            }
+                        }
+                    }
+                    register_signin_popup_handlers(ctrl_inner.clone(), webview.clone());
+                    let devtools_enabled = ctrl_inner.borrow().devtools_enabled;
+                    // SAFETY: live webview on the STA thread.
+                    if let Ok(settings) = unsafe { webview.Settings() } {
+                        apply_desktop_settings(&settings, devtools_enabled, false);
+                    }
+                    let target = HSTRING::from(nav_uri.as_str());
+                    // SAFETY: live webview on the STA thread; target outlives the call.
+                    let _ = unsafe { webview.Navigate(&target) };
+                }
+                Err(e) => {
+                    logging::log(format!(
+                        "popup_webview_failed code={:#x}",
+                        e.code().0
+                    ));
+                    teardown_signin_popup(&ctrl_inner, "webview_failed");
+                }
+            }
+            Ok(())
+        },
+    ));
+    // SAFETY: `env` is the stored live environment, `hwnd` is the
+    // just-created popup window, and `handler` keeps the host Rc
+    // alive after this synchronous call returns.
+    if let Err(e) = unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) } {
+        logging::log(format!(
+            "popup_controller_failed code={:#x}",
+            e.code().0
+        ));
+        teardown_signin_popup(inner, "controller_create_failed");
+    }
+}
+
+/// Close and destroy the sign-in popup (if any): closes its
+/// controller, then destroys its window (which reclaims the
+/// userdata Rc clone in WM_DESTROY). Borrow discipline: state is
+/// taken out in one borrow; Close/DestroyWindow run after it drops.
+fn teardown_signin_popup(inner: &Rc<RefCell<HostInner>>, reason: &str) {
+    let state = inner.borrow_mut().popup.take();
+    let Some(state) = state else {
+        return;
+    };
+    logging::log(format!("popup_closed reason={reason}"));
+    if let Some(controller) = &state.controller {
+        // SAFETY: live popup controller on the STA thread.
+        let _ = unsafe { controller.Close() };
+    }
+    if !state.hwnd.0.is_null() {
+        // SAFETY: `state.hwnd` is this popup's window, created by
+        // open_signin_popup on this thread. DestroyWindow runs
+        // WM_DESTROY synchronously (reclaims userdata Rc).
+        let _ = unsafe { DestroyWindow(state.hwnd) };
+    }
+}
+
+/// OAuth finished in the popup: close it and navigate the MAIN
+/// view to the final Spotify URL (carrying any auth params), so
+/// the player page picks the session up exactly like a same-tab
+/// redirect would.
+fn complete_signin_popup(inner: &Rc<RefCell<HostInner>>, url: &str) {
+    logging::log(format!(
+        "popup_signin_complete host={}",
+        host_of(url)
+    ));
+    teardown_signin_popup(inner, "complete");
+    let main_webview = inner.borrow().webview.clone();
+    if let Some(webview) = main_webview {
+        let target = HSTRING::from(url);
+        // SAFETY: live main webview on the STA thread; target outlives the call.
+        let _ = unsafe { webview.Navigate(&target) };
+    }
+}
+
+/// Wire the popup webview's handlers (stored in PopupWindowState):
+/// same navigation allowlist as the main view, permission denial,
+/// nested popups blocked, and completion detection (return to a
+/// Spotify host closes the popup and resumes in the main view).
+fn register_signin_popup_handlers(inner: Rc<RefCell<HostInner>>, webview: ICoreWebView2) {
+    // --- NavigationStarting -------------------------------------------
+    let nav_starting = NavigationStartingEventHandler::create(Box::new(
+        move |_sender: Option<ICoreWebView2>,
+              args: Option<ICoreWebView2NavigationStartingEventArgs>| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let uri = {
+                let mut pwstr = PWSTR::null();
+                // SAFETY: `args` is the live event-args object for this
+                // callback; `take_pwstr` frees the returned PWSTR.
+                match unsafe { args.Uri(&mut pwstr) } {
+                    Ok(()) => webview2_com::take_pwstr(pwstr),
+                    Err(_) => String::new(),
+                }
+            };
+            if is_navigation_allowed(&uri) {
+                return Ok(());
+            }
+            // SAFETY: `args` is live for this callback; cancelling a
+            // disallowed navigation is its purpose.
+            let _ = unsafe { args.SetCancel(true) };
+            logging::log(format!(
+                "popup_nav_blocked host={}",
+                host_of(&uri)
+            ));
+            if is_external_link_allowed(&uri) {
+                open_external(&uri);
+            }
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    match unsafe { webview.add_NavigationStarting(&nav_starting, &mut token) } {
+        Ok(()) => {
+            if let Some(popup) = inner.borrow_mut().popup.as_mut() {
+                popup.nav_starting_handler =
+                    nav_starting.cast::<windows::core::IUnknown>().ok();
+                popup.nav_starting_token = token;
+            }
+        }
+        Err(e) => logging::log(format!("popup_nav_starting_handler_error={e}")),
+    }
+
+    // --- NavigationCompleted ------------------------------------------
+    let nav_inner = inner.clone();
+    let nav_completed = NavigationCompletedEventHandler::create(Box::new(
+        move |sender: Option<ICoreWebView2>,
+              args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut success = BOOL(0);
+            // SAFETY: `args` is live for this callback.
+            let success = unsafe { args.IsSuccess(&mut success) }
+                .map(|()| success.as_bool())
+                .unwrap_or(false);
+            if !success {
+                logging::log("popup_page_load=failed");
+                return Ok(());
+            }
+            let source = sender
+                .as_ref()
+                .map(|core| {
+                    let mut pwstr = PWSTR::null();
+                    // SAFETY: `core` is the live sender webview for
+                    // this callback; `take_pwstr` frees the PWSTR.
+                    match unsafe { core.Source(&mut pwstr) } {
+                        Ok(()) => webview2_com::take_pwstr(pwstr),
+                        Err(_) => String::new(),
+                    }
+                })
+                .unwrap_or_default();
+            logging::log(format!(
+                "popup_page_load=finished host={}",
+                host_of(&source)
+            ));
+            if is_signin_completion_url(&source) {
+                complete_signin_popup(&nav_inner, &source);
+            }
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    match unsafe { webview.add_NavigationCompleted(&nav_completed, &mut token) } {
+        Ok(()) => {
+            if let Some(popup) = inner.borrow_mut().popup.as_mut() {
+                popup.nav_completed_handler =
+                    nav_completed.cast::<windows::core::IUnknown>().ok();
+                popup.nav_completed_token = token;
+            }
+        }
+        Err(e) => logging::log(format!("popup_nav_completed_handler_error={e}")),
+    }
+
+    // --- PermissionRequested: deny everything (same as main view) -----
+    let permission = PermissionRequestedEventHandler::create(Box::new(
+        move |_sender: Option<ICoreWebView2>,
+              args: Option<ICoreWebView2PermissionRequestedEventArgs>| {
+            if let Some(args) = args {
+                // SAFETY: `args` is live for this callback; denying via
+                // SetState is the documented use.
+                let _ = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+            }
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    match unsafe { webview.add_PermissionRequested(&permission, &mut token) } {
+        Ok(()) => {
+            if let Some(popup) = inner.borrow_mut().popup.as_mut() {
+                popup.permission_handler =
+                    permission.cast::<windows::core::IUnknown>().ok();
+                popup.permission_token = token;
+            }
+        }
+        Err(e) => logging::log(format!("popup_permission_handler_error={e}")),
+    }
+
+    // --- NewWindowRequested: no nested popups --------------------------
+    let new_window = NewWindowRequestedEventHandler::create(Box::new(
+        move |_sender: Option<ICoreWebView2>,
+              args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            // SAFETY: `args` is live for this callback; handled stops
+            // WebView2 opening a nested window from the popup.
+            let _ = unsafe { args.SetHandled(true) };
+            let uri = {
+                let mut pwstr = PWSTR::null();
+                // SAFETY: live args for this callback; take_pwstr frees.
+                match unsafe { args.Uri(&mut pwstr) } {
+                    Ok(()) => webview2_com::take_pwstr(pwstr),
+                    Err(_) => String::new(),
+                }
+            };
+            logging::log(format!(
+                "popup_nested_blocked host={}",
+                host_of(&uri)
+            ));
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    match unsafe { webview.add_NewWindowRequested(&new_window, &mut token) } {
+        Ok(()) => {
+            if let Some(popup) = inner.borrow_mut().popup.as_mut() {
+                popup.new_window_handler =
+                    new_window.cast::<windows::core::IUnknown>().ok();
+                popup.new_window_token = token;
+            }
+        }
+        Err(e) => logging::log(format!("popup_new_window_handler_error={e}")),
+    }
+
+    // --- ProcessFailed: tear the popup down (main view unaffected) ----
+    let pf_inner = inner.clone();
+    let process_failed = ProcessFailedEventHandler::create(Box::new(
+        move |_sender: Option<ICoreWebView2>,
+              _args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+            logging::log("popup_process_failed");
+            teardown_signin_popup(&pf_inner, "process_failed");
+            Ok(())
+        },
+    ));
+    let mut token: i64 = 0;
+    match unsafe { webview.add_ProcessFailed(&process_failed, &mut token) } {
+        Ok(()) => {
+            if let Some(popup) = inner.borrow_mut().popup.as_mut() {
+                popup.process_failed_handler =
+                    process_failed.cast::<windows::core::IUnknown>().ok();
+                popup.process_failed_token = token;
+            }
+        }
+        Err(e) => logging::log(format!("popup_process_failed_handler_error={e}")),
     }
 }
 
@@ -1094,7 +1697,11 @@ fn create_controller(inner: Rc<RefCell<HostInner>>) {
 ///   behavior. Spotify's own right-click menus are HTML and unaffected
 ///   either way; the default browser menu only appears on non-Spotify
 ///   surfaces (and provides copy/paste there).
-fn apply_desktop_settings(settings: &ICoreWebView2Settings, devtools_enabled: bool) {
+fn apply_desktop_settings(
+    settings: &ICoreWebView2Settings,
+    devtools_enabled: bool,
+    enable_nonclient_region: bool,
+) {
     // SAFETY: `settings` is the live settings object of this host's webview
     // on the STA thread for the duration of this call.
     unsafe {
@@ -1149,16 +1756,21 @@ fn apply_desktop_settings(settings: &ICoreWebView2Settings, devtools_enabled: bo
     // behavior is in effect from the first document. Best-effort: on
     // failure the host keeps the native caption (mode toggle stays off
     // visually because window frame reclaim requires this agreement).
-    if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
-        // SAFETY: live settings9 cast on the STA thread.
-        unsafe {
-            match s9.SetIsNonClientRegionSupportEnabled(true) {
-                Ok(()) => logging::log("nonclient_region=on"),
-                Err(e) => logging::log(format!("nonclient_region_error={e}")),
+    // Main window only: the sign-in popup is a plain native-caption
+    // window whose wnd-proc does not implement the non-client region
+    // agreement, so it keeps the stock caption untouched.
+    if enable_nonclient_region {
+        if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
+            // SAFETY: live settings9 cast on the STA thread.
+            unsafe {
+                match s9.SetIsNonClientRegionSupportEnabled(true) {
+                    Ok(()) => logging::log("nonclient_region=on"),
+                    Err(e) => logging::log(format!("nonclient_region_error={e}")),
+                }
             }
+        } else {
+            logging::log("nonclient_region=unavailable (native caption fallback)");
         }
-    } else {
-        logging::log("nonclient_region=unavailable (native caption fallback)");
     }
 }
 
@@ -1187,7 +1799,7 @@ fn on_webview_ready(
     // owned by the webview.
     match unsafe { webview.Settings() } {
         Ok(settings) => {
-            apply_desktop_settings(&settings, devtools_enabled);
+            apply_desktop_settings(&settings, devtools_enabled, true);
         }
         Err(e) => logging::log(format!("settings_error={e}")),
     }
@@ -1401,8 +2013,9 @@ fn on_webview_ready(
     }
 
     // --- NewWindowRequested -------------------------------------------
+    let popup_inner = inner.clone();
     let new_window = NewWindowRequestedEventHandler::create(Box::new(
-        move |sender: Option<ICoreWebView2>,
+        move |_sender: Option<ICoreWebView2>,
               args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
             let Some(args) = args else {
                 return Ok(());
@@ -1420,15 +2033,14 @@ fn on_webview_ready(
             // SAFETY: `args` is live for this callback; marking the
             // popup handled is what stops WebView2 opening a new window.
             let _ = unsafe { args.SetHandled(true) };
-            if is_popup_inplace_allowed(&uri) {
-                if let Some(sender) = sender {
-                    let target = HSTRING::from(uri.as_str());
-                    // SAFETY: `sender` is the live source webview on
-                    // the STA thread and `target` outlives this call;
-                    // navigating the current webview in place keeps
-                    // OAuth popups (Google/Apple/Facebook) working.
-                    let _ = unsafe { sender.Navigate(&target) };
-                }
+            if is_popup_allowed(&uri) {
+                // OAuth sign-in (Facebook/Google/Apple): open a
+                // dedicated sign-in window (own controller, same
+                // profile) so the provider login never replaces the
+                // player page. It closes itself on return to a
+                // Spotify host and hands the final URL to the main
+                // view (see open_signin_popup/complete_signin_popup).
+                open_signin_popup(&popup_inner, &uri);
             } else if uri == "about:blank" {
                 // window.open('about:blank')-first popup flows (OAuth
                 // sign-in, Document PiP/miniplayer) must never navigate
@@ -1786,14 +2398,15 @@ pub fn is_navigation_allowed(url: &str) -> bool {
     }
 }
 
-/// Popup policy (ported from Rustify-Hardened): a popup may navigate
-/// the main view in place ONLY for https on an allowlisted host
-/// (OAuth sign-in popups). `about:blank` popups (window.open-first
-/// flows, Document Picture-in-Picture / Miniplayer) and
-/// `chrome-extension` popups are blocked: navigating the main view
-/// to about:blank destroys the player page (black window) and
-/// strands popup-based sign-ins on the provider page.
-pub fn is_popup_inplace_allowed(uri: &str) -> bool {
+/// Popup policy (ported from Rustify-Hardened): a popup may open
+/// the dedicated sign-in window ONLY for https on an allowlisted
+/// host (OAuth sign-in popups). `about:blank` popups
+/// (window.open-first flows, Document Picture-in-Picture /
+/// Miniplayer) and `chrome-extension` popups are blocked:
+/// navigating the main view to about:blank destroys the player
+/// page (black window) and strands popup-based sign-ins on the
+/// provider page.
+pub fn is_popup_allowed(uri: &str) -> bool {
     if uri == "about:blank" {
         return false;
     }
@@ -1807,6 +2420,26 @@ pub fn is_popup_inplace_allowed(uri: &str) -> bool {
         Some(host) => ALLOWED_HOSTS.contains(&host),
         None => false,
     }
+}
+
+/// Sign-in completion: the popup finished when it lands back on a
+/// Spotify host (the provider redirected there with the auth
+/// result). The popup then closes and the main view navigates to
+/// this URL. Provider hosts (facebook/google/apple) never match.
+fn is_signin_completion_url(url: &str) -> bool {
+    const SIGNIN_RETURN_HOSTS: [&str; 4] = [
+        "open.spotify.com",
+        "accounts.spotify.com",
+        "www.spotify.com",
+        "spotify.com",
+    ];
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|h| SIGNIN_RETURN_HOSTS.contains(&h))
 }
 
 /// External-link policy (ported from Rustify-Hardened): only
@@ -1828,8 +2461,8 @@ fn is_external_link_allowed(uri: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_external_link_allowed, is_navigation_allowed, is_popup_inplace_allowed,
-        is_shell_message_source_allowed,
+        is_external_link_allowed, is_navigation_allowed, is_popup_allowed,
+        is_shell_message_source_allowed, is_signin_completion_url,
     };
 
     #[test]
@@ -1856,24 +2489,39 @@ mod tests {
     }
 
     #[test]
-    fn popup_oauth_inplace_allowed() {
-        assert!(is_popup_inplace_allowed("https://accounts.google.com/o/oauth2"));
-        assert!(is_popup_inplace_allowed("https://open.spotify.com/"));
-        assert!(is_popup_inplace_allowed(
+    fn popup_oauth_allowed() {
+        assert!(is_popup_allowed("https://accounts.google.com/o/oauth2"));
+        assert!(is_popup_allowed("https://open.spotify.com/"));
+        assert!(is_popup_allowed(
             "https://www.facebook.com/dialog/oauth?client_id=x"
         ));
     }
 
     #[test]
     fn popup_about_blank_and_others_blocked() {
-        // window.open('about:blank')-first flows must never navigate
-        // the main view (black window / stranded Facebook sign-in).
-        assert!(!is_popup_inplace_allowed("about:blank"));
-        assert!(!is_popup_inplace_allowed("chrome-extension://x"));
-        assert!(!is_popup_inplace_allowed("https://evil.com/"));
-        assert!(!is_popup_inplace_allowed("http://accounts.google.com/"));
-        assert!(!is_popup_inplace_allowed(""));
-        assert!(!is_popup_inplace_allowed("garbage"));
+        // window.open('about:blank')-first flows must never open a
+        // popup onto the main view (black window / stranded sign-in).
+        assert!(!is_popup_allowed("about:blank"));
+        assert!(!is_popup_allowed("chrome-extension://x"));
+        assert!(!is_popup_allowed("https://evil.com/"));
+        assert!(!is_popup_allowed("http://accounts.google.com/"));
+        assert!(!is_popup_allowed(""));
+        assert!(!is_popup_allowed("garbage"));
+    }
+
+    #[test]
+    fn signin_completion_hosts() {
+        assert!(is_signin_completion_url("https://open.spotify.com/"));
+        assert!(is_signin_completion_url(
+            "https://accounts.spotify.com/login?continue=x"
+        ));
+        assert!(!is_signin_completion_url(
+            "https://www.facebook.com/dialog/oauth"
+        ));
+        assert!(!is_signin_completion_url("https://accounts.google.com/"));
+        assert!(!is_signin_completion_url("http://open.spotify.com/"));
+        assert!(!is_signin_completion_url("about:blank"));
+        assert!(!is_signin_completion_url("garbage"));
     }
 
     #[test]
