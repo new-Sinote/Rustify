@@ -1826,8 +1826,9 @@ fn on_webview_ready(
     }
 
     // --- NavigationStarting -------------------------------------------
+    let nav_popup_inner = inner.clone();
     let nav_starting = NavigationStartingEventHandler::create(Box::new(
-        move |_sender: Option<ICoreWebView2>,
+        move |sender: Option<ICoreWebView2>,
               args: Option<ICoreWebView2NavigationStartingEventArgs>| {
             let Some(args) = args else {
                 return Ok(());
@@ -1843,6 +1844,40 @@ fn on_webview_ready(
                     Err(_) => String::new(),
                 }
             };
+            // OAuth sign-in buttons on Spotify's login pages navigate
+            // the SAME tab to the provider (no window.open, so
+            // NewWindowRequested never fires). Route that first hop
+            // into the dedicated sign-in window instead: cancel the
+            // main-view navigation and open the popup on this URL.
+            // The main view stays on the login page underneath and
+            // resumes via complete_signin_popup on return.
+            if is_oauth_signin_url(&uri) {
+                let source_host = sender
+                    .as_ref()
+                    .map(|core| {
+                        let mut pwstr = PWSTR::null();
+                        // SAFETY: `core` is the live sender webview for
+                        // this callback; take_pwstr frees the PWSTR.
+                        match unsafe { core.Source(&mut pwstr) } {
+                            Ok(()) => host_of(&webview2_com::take_pwstr(pwstr)),
+                            Err(_) => String::new(),
+                        }
+                    })
+                    .unwrap_or_default();
+                if source_host == "accounts.spotify.com"
+                    || source_host == "open.spotify.com"
+                {
+                    // SAFETY: `args` is live for this callback;
+                    // cancelling keeps the main view on the login page.
+                    let _ = unsafe { args.SetCancel(true) };
+                    logging::log(format!(
+                        "signin_nav_redirected_to_popup host={}",
+                        host_of(&uri)
+                    ));
+                    open_signin_popup(&nav_popup_inner, &uri);
+                    return Ok(());
+                }
+            }
             if is_navigation_allowed(&uri) {
                 return Ok(());
             }
@@ -2422,6 +2457,29 @@ pub fn is_popup_allowed(uri: &str) -> bool {
     }
 }
 
+/// OAuth sign-in entry URLs: the provider hosts Spotify's login
+/// buttons navigate to (same-tab, from the Spotify login pages).
+/// A main-view navigation from a Spotify host to one of these is
+/// redirected into the sign-in popup window instead of replacing
+/// the player page.
+fn is_oauth_signin_url(url: &str) -> bool {
+    const OAUTH_SIGNIN_HOSTS: [&str; 6] = [
+        "www.facebook.com",
+        "m.facebook.com",
+        "web.facebook.com",
+        "accounts.google.com",
+        "accounts.youtube.com",
+        "appleid.apple.com",
+    ];
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|h| OAUTH_SIGNIN_HOSTS.contains(&h))
+}
+
 /// Sign-in completion: the popup finished when it lands back on a
 /// Spotify host (the provider redirected there with the auth
 /// result). The popup then closes and the main view navigates to
@@ -2461,7 +2519,7 @@ fn is_external_link_allowed(uri: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_external_link_allowed, is_navigation_allowed, is_popup_allowed,
+        is_external_link_allowed, is_navigation_allowed, is_oauth_signin_url, is_popup_allowed,
         is_shell_message_source_allowed, is_signin_completion_url,
     };
 
@@ -2507,6 +2565,20 @@ mod tests {
         assert!(!is_popup_allowed("http://accounts.google.com/"));
         assert!(!is_popup_allowed(""));
         assert!(!is_popup_allowed("garbage"));
+    }
+
+    #[test]
+    fn oauth_signin_hosts() {
+        assert!(is_oauth_signin_url(
+            "https://www.facebook.com/dialog/oauth?client_id=x"
+        ));
+        assert!(is_oauth_signin_url("https://accounts.google.com/o/oauth2"));
+        assert!(is_oauth_signin_url("https://appleid.apple.com/auth/authorize"));
+        assert!(!is_oauth_signin_url("https://open.spotify.com/"));
+        assert!(!is_oauth_signin_url("https://graph.facebook.com/"));
+        assert!(!is_oauth_signin_url("http://www.facebook.com/"));
+        assert!(!is_oauth_signin_url("about:blank"));
+        assert!(!is_oauth_signin_url("garbage"));
     }
 
     #[test]
