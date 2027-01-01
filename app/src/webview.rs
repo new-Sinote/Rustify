@@ -1248,7 +1248,7 @@ fn register_signin_popup_handlers(inner: Rc<RefCell<HostInner>>, webview: ICoreW
                     Err(_) => String::new(),
                 }
             };
-            if is_navigation_allowed(&uri) {
+            if is_popup_navigation_allowed(&uri) {
                 return Ok(());
             }
             // SAFETY: `args` is live for this callback; cancelling a
@@ -2489,6 +2489,38 @@ pub fn is_popup_allowed(uri: &str) -> bool {
     }
 }
 
+/// Google-owned host check for the sign-in popup's redirect
+/// chains: Google's auth flow hops between its own properties
+/// (accounts.google.com -> accounts.google.com.om (ccTLD CNAME to
+/// accounts-cctld.l.google.com, verified) -> www.google.com ...),
+/// which a fixed exact-match list keeps missing (live blocker:
+/// post-password submit froze on the cancelled .com.om hop). The
+/// suffix rules can only match domains Google itself owns
+/// (subdomains of google.com / google.com.om cannot be registered
+/// by anyone else); lookalikes (evilgoogle.com,
+/// google.com.evil.com) do not match. Popup-only: the main view
+/// keeps the exact-match allowlist.
+fn is_google_owned_host(host: &str) -> bool {
+    host == "google.com"
+        || host == "google.com.om"
+        || host.ends_with(".google.com")
+        || host.ends_with(".google.com.om")
+}
+
+/// Popup navigation policy: the main allowlist, plus Google-owned
+/// hosts for the auth redirect chain (see is_google_owned_host).
+fn is_popup_navigation_allowed(uri: &str) -> bool {
+    if is_navigation_allowed(uri) {
+        return true;
+    }
+    url::Url::parse(uri)
+        .map(|u| {
+            u.scheme() == "https"
+                && u.host_str().is_some_and(is_google_owned_host)
+        })
+        .unwrap_or(false)
+}
+
 /// OAuth sign-in entry URLs: the provider hosts Spotify's login
 /// buttons navigate to (same-tab, from the Spotify login pages).
 /// A main-view navigation from a Spotify host to one of these is
@@ -2552,7 +2584,8 @@ fn is_external_link_allowed(uri: &str) -> bool {
 mod tests {
     use super::{
         is_external_link_allowed, is_navigation_allowed, is_oauth_signin_url, is_popup_allowed,
-        is_shell_message_source_allowed, is_signin_completion_url,
+        is_popup_navigation_allowed, is_shell_message_source_allowed,
+        is_signin_completion_url,
     };
 
     #[test]
@@ -2597,6 +2630,25 @@ mod tests {
         assert!(!is_popup_allowed("http://accounts.google.com/"));
         assert!(!is_popup_allowed(""));
         assert!(!is_popup_allowed("garbage"));
+    }
+
+    #[test]
+    fn popup_navigation_google_suffix() {
+        // Live blocker: Google's post-password hop to its ccTLD host.
+        assert!(is_popup_navigation_allowed(
+            "https://accounts.google.com.om/signin/challenge/pwd"
+        ));
+        assert!(is_popup_navigation_allowed("https://accounts.google.com/"));
+        assert!(is_popup_navigation_allowed("https://www.google.com/"));
+        assert!(is_popup_navigation_allowed("https://myaccount.google.com/"));
+        // Main allowlist still applies inside the popup.
+        assert!(is_popup_navigation_allowed("https://www.facebook.com/"));
+        assert!(is_popup_navigation_allowed("about:blank"));
+        // Lookalikes never match.
+        assert!(!is_popup_navigation_allowed("https://evilgoogle.com/"));
+        assert!(!is_popup_navigation_allowed("https://google.com.evil.com/"));
+        assert!(!is_popup_navigation_allowed("http://accounts.google.com.om/"));
+        assert!(!is_popup_navigation_allowed("https://accounts.google.com.evil.com/"));
     }
 
     #[test]
