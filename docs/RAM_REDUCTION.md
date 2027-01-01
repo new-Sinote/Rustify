@@ -143,3 +143,26 @@ Biggest users at load: main renderer (286 MB commit @20 s), browser process (69 
 - **ReCAPTCHA-frame block (R1):** 47–95 MB while active (research §9.2) — above 2% but gated: unverified against a real account's login/play paths and removes a deliberate bot-protection frame. Left as a documented experiment, not shipped.
 - **CDP memory purge / pressure simulation (L7):** measured null (heap 42.3 → 42.4 MB under `critical` pressure simulation; freeze frees ~1 MB — research §10.1).
 - **Embed/mini-player shell (A2):** unverified Free full-track support + Widget Terms constraints + full product rewrite (research §4.8).
+
+---
+
+## 5. Live logged-in session — playing-state measurements (2027-01-01)
+
+Build: branch `memory-reduction` at `d7be164`; release exe launched as PID 11144. The user logged in and controlled playback personally; credentials were never handled by the agent. Headline numbers use `bench/memory/measure-tree.ps1` (relative same-tool comparisons; read the §2 PSS caveat).
+
+**Startup → play.** Log: `audio=paused` at 0.2 s, hydrate park at 32.4 s (`memory=low`/`memory=park (policy)`), then user pressed play → at 41.4 s exactly `memory=normal ok`, `memory=wake (policy)`, `audio=playing`. The policy wake on play fired in the same millisecond as the audio transition.
+
+**Playing, foreground (two samples ~6 s apart):**
+
+| Sample | Procs | PSS | Private WS | Private commit |
+|---|---:|---:|---:|---:|
+| 1 | 10 | 546.3 MB | 401.1 MB | 536.2 MB |
+| 2 (+6 s) | 10 | 528.8 MB | 384.0 MB | 515.2 MB |
+
+Per-process (sample 1): main renderer cid 5 — PSS 240.7 MB, privWS 204.6 MB, commit 271.1 MB; browser — PSS 120.5 MB; Widevine CDM broker — PSS 83.9 MB; GPU (software) — 36.1 MB PSS; reCAPTCHA aux renderer cid 9 — 21.2 MB PSS; audio service present only while playing (7.8 MB commit); uBOL extension renderer already exited. Cumulative WebView2 CPU counter read 23.45 s for the whole tree since launch (startup-inclusive, so not a playing rate).
+
+**Hidden to tray while playing (the Attempt 1 bug case, live):** at 70.3 s the log shows only `close_button_hidden` — **no `memory=low`, no `suspend`**. Snapshot: PSS 529.8 MB, privWS 386.4 MB, commit 517.0 MB — statistically unchanged from foreground playing, and no `audio=paused` was logged until the user paused ~33 s later, i.e. playback continued through the hide with the renderer at NORMAL. (On v0.4.0 this same hide applied LOW to the active renderer.)
+
+**Pause while tray-hidden:** at 103.7 s one timestamp carries the whole chain — `audio=paused` → `memory=low` → `suspend=requested` → `memory=park (policy)` → `suspend=ok` → `mempri=low ok=7 fail=0`. No 25 s debounce while hidden (by design). Snapshots: **PSS 14.9 MB, privWS 8.6 MB** immediately, and PSS 15.5 MB / privWS 9.0 MB after +20 s (no creep), with private commit stable at ~491 MB — the session alive but resident-free, exactly the Attempt 2/4 design point. (Hibernate would reclaim the commit too; it is off by default.)
+
+**Not measured in this session:** a same-account A/B against the unmodified v0.4.0 binary while playing (the original binary was not re-run logged-in); per-core playing CPU rate (only cumulative counters were read); resume-from-suspend latency with a real click later than the harness's posted message. Paused-state A/Bs remain Attempts 1–5 above.
