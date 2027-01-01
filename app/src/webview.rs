@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Controller2, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+    ICoreWebView2Environment8,
     ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2ProcessFailedEventArgs, ICoreWebView2Settings, ICoreWebView2Settings2,
@@ -45,6 +46,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
+};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{
+    OpenProcess, ProcessMemoryPriority, SetProcessInformation, MEMORY_PRIORITY_INFORMATION,
+    PROCESS_SET_INFORMATION,
 };
 
 use crate::logging;
@@ -238,6 +245,9 @@ struct HostInner {
     /// A rebuild (post-hibernate recreation) is in flight; guards
     /// against double-create on rapid restore calls.
     rebuild_in_flight: bool,
+    /// PIDs whose memory priority we lowered (hidden+paused); restored
+    /// to NORMAL on wake. Empty when not lowered.
+    lowered_pids: Vec<u32>,
 }
 
 const ENV_RECREATE_MAX_ATTEMPTS: u32 = 3;
@@ -333,6 +343,7 @@ impl WebViewHost {
             suspended: false,
             intentional_close: false,
             rebuild_in_flight: false,
+            lowered_pids: Vec::new(),
         }));
 
         let options = CoreWebView2EnvironmentOptions::default();
@@ -467,6 +478,77 @@ impl WebViewHost {
     /// policy guarantees both; `TrySuspend` itself reports failure
     /// best-effort). On any failure we fall back to memory-level LOW so
     /// the hidden+paused state still trims.
+    /// Lower (or restore) the OS memory priority of this environment's
+    /// renderer/GPU/utility processes via `SetProcessInformation`.
+    /// The browser process itself is left at NORMAL (control plane).
+    /// Best-effort: any failure is logged once per call, never fatal.
+    /// Only ever called from the paused+hidden suspend path and the
+    /// foreground wake path — never while playing.
+    fn apply_memory_priority(&self, low: bool) {
+        let env = self.inner.borrow().env.clone();
+        let Some(env) = env else { return };
+        let env8: ICoreWebView2Environment8 = match env.cast() {
+            Ok(e) => e,
+            Err(_) => {
+                logging::log("mempri=unavailable (no ICoreWebView2Environment8)");
+                return;
+            }
+        };
+        // SAFETY: live cast from this host's environment on the STA thread.
+        let collection = match unsafe { env8.GetProcessInfos() } {
+            Ok(c) => c,
+            Err(e) => {
+                logging::log(format!("mempri=list_error code={:#x}", e.code().0));
+                return;
+            }
+        };
+        let mut count: u32 = 0;
+        // SAFETY: `&mut count` is a valid out slot for the synchronous call.
+        if unsafe { collection.Count(&mut count) }.is_err() {
+            return;
+        }
+        let level = if low { 2u32 } else { 5u32 }; // LOW / NORMAL (MEMORY_PRIORITY_*)
+        let mut pids: Vec<u32> = Vec::new();
+        for i in 0..count {
+            let info = match unsafe { collection.GetValueAtIndex(i) } {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
+            let mut kind = COREWEBVIEW2_PROCESS_KIND(0);
+            let mut pid: i32 = 0;
+            // SAFETY: both are valid out slots for synchronous getters.
+            if unsafe { info.Kind(&mut kind) }.is_err()
+                || unsafe { info.ProcessId(&mut pid) }.is_err()
+                || pid <= 0
+            {
+                continue;
+            }
+            if kind == COREWEBVIEW2_PROCESS_KIND_BROWSER {
+                continue;
+            }
+            pids.push(pid as u32);
+        }
+        let mut ok = 0u32;
+        let mut fail = 0u32;
+        for pid in &pids {
+            if set_process_memory_priority(*pid, level) {
+                ok += 1;
+            } else {
+                fail += 1;
+            }
+        }
+        let total = pids.len();
+        if low {
+            self.inner.borrow_mut().lowered_pids = pids;
+        } else {
+            self.inner.borrow_mut().lowered_pids.clear();
+        }
+        logging::log(format!(
+            "mempri={} ok={ok} fail={fail} total={total}",
+            if low { "low" } else { "normal" },
+        ));
+    }
+
     pub fn suspend(&self) {
         if self.inner.borrow().suspended {
             return;
@@ -503,6 +585,9 @@ impl WebViewHost {
                     Ok(()) if is_successful => {
                         inner.borrow_mut().suspended = true;
                         logging::log("suspend=ok");
+                        // Hidden+paused: let the OS trim these pages
+                        // first under pressure. Restored on wake.
+                        apply_memory_priority_to(&inner, true);
                     }
                     Ok(()) => {
                         logging::log("suspend=failed (best-effort), falling back to LOW");
@@ -570,6 +655,11 @@ impl WebViewHost {
     }
 
     pub fn wake(&self) {
+        // Foreground again: undo any memory-priority lowering first
+        // (cheap, synchronous; the pages fault back at NORMAL priority).
+        if !self.inner.borrow().lowered_pids.is_empty() {
+            self.apply_memory_priority(false);
+        }
         match self.query_suspended() {
             Some(true) => self.resume(),
             Some(false) => {
@@ -684,6 +774,97 @@ fn teardown_webview(inner: &Rc<RefCell<HostInner>>, drop_env: bool) {
         // `HostInner` above; closing releases the webview/browser.
         let _ = unsafe { old.Close() };
     }
+}
+
+/// Free-function form of `apply_memory_priority` for async handlers.
+fn apply_memory_priority_to(inner: &Rc<RefCell<HostInner>>, low: bool) {
+    let env = inner.borrow().env.clone();
+    let Some(env) = env else { return };
+    let env8: ICoreWebView2Environment8 = match env.cast() {
+        Ok(e) => e,
+        Err(_) => {
+            logging::log("mempri=unavailable (no ICoreWebView2Environment8)");
+            return;
+        }
+    };
+    let collection = match unsafe { env8.GetProcessInfos() } {
+        Ok(c) => c,
+        Err(e) => {
+            logging::log(format!("mempri=list_error code={:#x}", e.code().0));
+            return;
+        }
+    };
+    let mut count: u32 = 0;
+    if unsafe { collection.Count(&mut count) }.is_err() {
+        return;
+    }
+    let level = if low { 2u32 } else { 5u32 };
+    let mut pids: Vec<u32> = Vec::new();
+    for i in 0..count {
+        let info = match unsafe { collection.GetValueAtIndex(i) } {
+            Ok(info) => info,
+            Err(_) => continue,
+        };
+        let mut kind = COREWEBVIEW2_PROCESS_KIND(0);
+        let mut pid: i32 = 0;
+        if unsafe { info.Kind(&mut kind) }.is_err()
+            || unsafe { info.ProcessId(&mut pid) }.is_err()
+            || pid <= 0
+        {
+            continue;
+        }
+        if kind == COREWEBVIEW2_PROCESS_KIND_BROWSER {
+            continue;
+        }
+        pids.push(pid as u32);
+    }
+    let mut ok = 0u32;
+    let mut fail = 0u32;
+    for pid in &pids {
+        if set_process_memory_priority(*pid, level) {
+            ok += 1;
+        } else {
+            fail += 1;
+        }
+    }
+    let total = pids.len();
+    if low {
+        inner.borrow_mut().lowered_pids = pids;
+    } else {
+        inner.borrow_mut().lowered_pids.clear();
+    }
+    logging::log(format!(
+        "mempri={} ok={ok} fail={fail} total={total}",
+        if low { "low" } else { "normal" },
+    ));
+}
+
+/// Set one process's default memory priority (best-effort).
+/// `level`: 2 = MEMORY_PRIORITY_LOW, 5 = MEMORY_PRIORITY_NORMAL.
+fn set_process_memory_priority(pid: u32, level: u32) -> bool {
+    // SAFETY: `PROCESS_SET_INFORMATION` is the documented access
+    // `SetProcessInformation` requires (query-limited alone is denied
+    // cross-process); the handle is closed here.
+    let handle = match unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: windows::Win32::System::Threading::MEMORY_PRIORITY(level),
+    };
+    // SAFETY: `info` is a live struct passed by pointer for the
+    // synchronous call; class+size match the struct per the docs.
+    let result = unsafe {
+        SetProcessInformation(
+            handle,
+            ProcessMemoryPriority,
+            &info as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    };
+    // SAFETY: `handle` is ours from `OpenProcess` above; closed exactly once.
+    let _ = unsafe { CloseHandle(handle) };
+    result.is_ok()
 }
 
 /// Apply `MemoryUsageTargetLevel` to the stored webview (if any).
