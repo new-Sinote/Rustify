@@ -231,6 +231,13 @@ struct HostInner {
     /// syncs it. Only consulted by `wake()` (which re-queries the real
     /// state via `IsSuspended` when available).
     suspended: bool,
+    /// Intentional hibernate: every auto-recreate path (ProcessFailed,
+    /// env-create completion, backoff timer) is gated off while true,
+    /// so an intentional `Close()` is never mistaken for a crash.
+    intentional_close: bool,
+    /// A rebuild (post-hibernate recreation) is in flight; guards
+    /// against double-create on rapid restore calls.
+    rebuild_in_flight: bool,
 }
 
 const ENV_RECREATE_MAX_ATTEMPTS: u32 = 3;
@@ -324,6 +331,8 @@ impl WebViewHost {
             env_recreate_attempts_left: ENV_RECREATE_MAX_ATTEMPTS,
             env_recreate_timer_id: 0,
             suspended: false,
+            intentional_close: false,
+            rebuild_in_flight: false,
         }));
 
         let options = CoreWebView2EnvironmentOptions::default();
@@ -374,7 +383,14 @@ impl WebViewHost {
     pub const RECREATE_TIMER_ID: usize = ENV_RECREATE_TIMER_ID;
 
     pub fn set_bounds(&self, width: i32, height: i32) {
-        let controller = self.inner.borrow().controller.clone();
+        // Always remember the latest size: while hibernated there is no
+        // controller yet, and the rebuild must create it at the current
+        // window size, not a stale startup size.
+        let controller = {
+            let mut guard = self.inner.borrow_mut();
+            guard.initial_bounds = (width, height);
+            guard.controller.clone()
+        };
         let Some(controller) = controller else {
             return;
         };
@@ -573,6 +589,101 @@ impl WebViewHost {
     fn set_memory_level(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, label: &str) {
         apply_memory_level(&self.inner, level, label);
     }
+
+    /// Intentionally tear the webview down (hibernate): closes the
+    /// controller *and* drops the environment so the browser process
+    /// exits — the only way to reclaim committed renderer memory.
+    /// Login/profile state lives in the user-data folder and survives.
+    /// All auto-recreate paths stay gated off until `rebuild()`.
+    pub fn hibernate(&self) {
+        {
+            let mut guard = self.inner.borrow_mut();
+            if guard.intentional_close {
+                return;
+            }
+            // Set BEFORE Close(): any ProcessFailed queued by the close
+            // must be ignored as intentional, never auto-recreated.
+            guard.intentional_close = true;
+            guard.rebuild_in_flight = false;
+        }
+        let hwnd = self.inner.borrow().hwnd;
+        crate::platform::kill_timer(hwnd, ENV_RECREATE_TIMER_ID);
+        self.inner.borrow_mut().env_recreate_timer_id = 0;
+        teardown_webview(&self.inner, true);
+        logging::log("hibernate=complete (webview closed, profile retained)");
+    }
+
+    /// True when hibernated (intentionally closed, no controller).
+    pub fn is_hibernated(&self) -> bool {
+        let guard = self.inner.borrow();
+        guard.intentional_close && guard.controller.is_none()
+    }
+
+    /// Recreate environment+controller after hibernate, reusing the
+    /// same folder/options as startup and crash recovery. No-op unless
+    /// hibernated and not already rebuilding. Resets the recreate
+    /// budget first so a single wake failure cannot brick the player.
+    pub fn rebuild(&self) {
+        let (folder, options) = {
+            let mut guard = self.inner.borrow_mut();
+            if guard.rebuild_in_flight || !guard.intentional_close {
+                return;
+            }
+            guard.intentional_close = false;
+            guard.rebuild_in_flight = true;
+            guard.env_recreate_attempts_left = ENV_RECREATE_MAX_ATTEMPTS;
+            (
+                HSTRING::from(guard.env_folder.as_os_str()),
+                guard.env_options.clone(),
+            )
+        };
+        logging::log("hibernate_rebuild=requested");
+        if let Err(e) = create_environment(self.inner.clone(), &folder, &options) {
+            logging::log(format!(
+                "hibernate_rebuild_call_failed code={:#x}",
+                e.code().0
+            ));
+            schedule_env_recreate_attempt(&self.inner, "hibernate_rebuild_failed");
+        }
+    }
+}
+
+/// Tear down controller+webview (and optionally the environment),
+/// clearing every stored handler/token. Shared by ProcessFailed
+/// recovery and intentional hibernate. Borrow discipline: all state
+/// mutation happens in one borrow; `Close()` runs after it drops.
+fn teardown_webview(inner: &Rc<RefCell<HostInner>>, drop_env: bool) {
+    let old_controller = {
+        let mut guard = inner.borrow_mut();
+        let old = guard.controller.take();
+        guard.webview = None;
+        guard.suspended = false;
+        if drop_env {
+            guard.env = None;
+        }
+        guard.nav_starting_handler = None;
+        guard.nav_starting_token = 0;
+        guard.nav_completed_handler = None;
+        guard.nav_completed_token = 0;
+        guard.new_window_handler = None;
+        guard.new_window_token = 0;
+        guard.permission_handler = None;
+        guard.permission_token = 0;
+        guard.download_handler = None;
+        guard.download_token = 0;
+        guard.process_failed_handler = None;
+        guard.process_failed_token = 0;
+        guard.audio_handler = None;
+        guard.audio_token = 0;
+        guard.web_message_handler = None;
+        guard.web_message_token = 0;
+        old
+    };
+    if let Some(old) = old_controller {
+        // SAFETY: `old` is this host's live controller taken out of
+        // `HostInner` above; closing releases the webview/browser.
+        let _ = unsafe { old.Close() };
+    }
 }
 
 /// Apply `MemoryUsageTargetLevel` to the stored webview (if any).
@@ -626,6 +737,13 @@ fn create_environment(
                         schedule_env_recreate_attempt(&env_inner, "env_create_null");
                         return Ok(());
                     };
+                    if env_inner.borrow().intentional_close {
+                        // Hibernate landed while creation was in flight:
+                        // drop the fresh environment instead of storing
+                        // it and resurrecting the player.
+                        logging::log("env_create_ignored reason=intentional_close");
+                        return Ok(());
+                    }
                     {
                         let mut guard = env_inner.borrow_mut();
                         guard.env = Some(environment);
@@ -655,7 +773,15 @@ fn create_environment(
 fn schedule_env_recreate_attempt(inner: &Rc<RefCell<HostInner>>, reason: &str) -> bool {
     let (hwnd, backoff_ms) = {
         let mut guard = inner.borrow_mut();
+        if guard.intentional_close {
+            logging::log(format!(
+                "env_recreate_ignored reason={reason} (intentional_close)"
+            ));
+            return false;
+        }
         if guard.env_recreate_attempts_left == 0 {
+            // A failed hibernate rebuild must not wedge `rebuild_in_flight`.
+            guard.rebuild_in_flight = false;
             logging::log(format!(
                 "env_recreate_exhausted reason={reason} (giving up; app stays on blank window)"
             ));
@@ -687,7 +813,7 @@ fn schedule_env_recreate_attempt(inner: &Rc<RefCell<HostInner>>, reason: &str) -
 pub fn on_env_recreate_timer(host: &WebViewHost) {
     let (folder, options, timer_id) = {
         let guard = host.inner.borrow();
-        if guard.env_recreate_timer_id != ENV_RECREATE_TIMER_ID {
+        if guard.intentional_close || guard.env_recreate_timer_id != ENV_RECREATE_TIMER_ID {
             return;
         }
         (
@@ -719,12 +845,22 @@ fn create_controller(inner: Rc<RefCell<HostInner>>) {
         move |error: windows::core::Result<()>, controller: Option<ICoreWebView2Controller>| {
             if let Err(e) = error {
                 logging::log(format!("webview_controller_failed code={:#x}", e.code().0));
+                ctrl_inner.borrow_mut().rebuild_in_flight = false;
                 return Ok(());
             }
             let Some(controller) = controller else {
                 logging::log("webview_controller_failed code=0x0");
+                ctrl_inner.borrow_mut().rebuild_in_flight = false;
                 return Ok(());
             };
+            if ctrl_inner.borrow().intentional_close {
+                // Hibernate landed while creation was in flight: close
+                // the late controller instead of storing/resurrecting.
+                logging::log("controller_create_ignored reason=intentional_close");
+                // SAFETY: just-created live controller on the STA thread.
+                let _ = unsafe { controller.Close() };
+                return Ok(());
+            }
             let (width, height) = {
                 let mut guard = ctrl_inner.borrow_mut();
                 guard.controller = Some(controller.clone());
@@ -856,6 +992,7 @@ fn on_webview_ready(
         let mut guard = inner.borrow_mut();
         guard.webview = Some(webview.clone());
         guard.suspended = false;
+        guard.rebuild_in_flight = false;
         (
             guard.devtools_enabled,
             guard.start_url.clone(),
@@ -1210,6 +1347,12 @@ fn on_webview_ready(
             let kind = unsafe { args.ProcessFailedKind(&mut kind) }
                 .map(|()| kind)
                 .unwrap_or(COREWEBVIEW2_PROCESS_FAILED_KIND(0));
+            if pf_inner.borrow().intentional_close {
+                // We closed this webview on purpose (hibernate): never
+                // auto-recreate from a failure this close may have caused.
+                logging::log("process_failed_ignored reason=intentional_close");
+                return Ok(());
+            }
             logging::log(format!("process_failed kind={kind:?}"));
             let browser_exited = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
             if browser_exited {
@@ -1223,45 +1366,15 @@ fn on_webview_ready(
             // via a new environment), so recreate the ENVIRONMENT with a
             // bounded retry/backoff. Other kinds (render process etc.)
             // keep the uniform controller recreate on the live environment.
-            // Borrow discipline: take the old controller out and drop the
-            // borrow before calling `Close`/recreating.
-            let (old_controller, env_folder, env_options) = {
-                let mut guard = pf_inner.borrow_mut();
-                let old = guard.controller.take();
-                guard.webview = None;
-                guard.suspended = false;
-                if browser_exited {
-                    // Dead environment: drop it before recreating.
-                    guard.env = None;
-                }
-                let folder = guard.env_folder.clone();
-                let options = guard.env_options.clone();
-                // The old controller/webview are being torn down: drop the
-                // stored handler objects/tokens too, so registration state
-                // never points at a dead webview. Fresh handlers are
-                // registered by `on_webview_ready` for the replacement.
-                guard.nav_starting_handler = None;
-                guard.nav_starting_token = 0;
-                guard.nav_completed_handler = None;
-                guard.nav_completed_token = 0;
-                guard.new_window_handler = None;
-                guard.new_window_token = 0;
-                guard.permission_handler = None;
-                guard.permission_token = 0;
-                guard.download_handler = None;
-                guard.download_token = 0;
-                guard.audio_handler = None;
-                guard.audio_token = 0;
-                guard.web_message_handler = None;
-                guard.web_message_token = 0;
-                (old, folder, options)
+            // Borrow discipline lives in `teardown_webview` (shared with
+            // intentional hibernate): take the old controller out, drop
+            // the borrow, then `Close()`/recreate. A dead environment
+            // (browser process exited) is dropped with the controller.
+            let (env_folder, env_options) = {
+                let guard = pf_inner.borrow();
+                (guard.env_folder.clone(), guard.env_options.clone())
             };
-            if let Some(old) = old_controller {
-                // SAFETY: `old` is this host's live controller taken
-                // out of `HostInner` above; closing it releases the
-                // dead webview before recreation.
-                let _ = unsafe { old.Close() };
-            }
+            teardown_webview(&pf_inner, browser_exited);
             if browser_exited {
                 // Recreate the ENVIRONMENT (bounded retry + backoff via
                 // `schedule_env_recreate_attempt`); its completion handler

@@ -56,6 +56,64 @@ pub fn load(data_dir: &Path) -> WindowConfig {
     }
 }
 
+/// User settings (`settings.txt`, sibling of `window.txt`).
+/// `hibernate_after_sec == 0` means auto-hibernate is off (the explicit
+/// tray "Unload player" action always works). Any parse failure falls
+/// back field-by-field to defaults, mirroring `window.txt` handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub hibernate_after_sec: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hibernate_after_sec: 0,
+        }
+    }
+}
+
+pub fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings.txt")
+}
+
+/// Load `settings.txt` from `data_dir`; any failure yields defaults.
+pub fn load_settings(data_dir: &Path) -> Settings {
+    match fs::read_to_string(settings_path(data_dir)) {
+        Ok(text) => parse_settings(&text),
+        Err(_) => Settings::default(),
+    }
+}
+
+/// Pure parser: `key=value` lines, unknown keys ignored.
+pub fn parse_settings(text: &str) -> Settings {
+    let mut settings = Settings::default();
+    for line in text.lines() {
+        if let Some(value) = line.trim().strip_prefix("hibernate_after_sec=") {
+            if let Ok(n) = value.trim().parse::<u64>() {
+                settings.hibernate_after_sec = n;
+            }
+        }
+    }
+    settings
+}
+
+pub fn format_settings(settings: &Settings) -> String {
+    format!("hibernate_after_sec={}\n", settings.hibernate_after_sec)
+}
+
+/// Persist settings atomically (temp file + rename, like `window.txt`).
+pub fn save_settings_atomic(data_dir: &Path, settings: &Settings) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let target = settings_path(data_dir);
+    let tmp = target.with_extension("txt.tmp");
+    fs::write(&tmp, format_settings(settings))?;
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Pure parser for the five-line upstream format. Corrupt/missing fields
 /// fall back to defaults field-by-field; width/height are clamped.
 pub fn parse_window_config(text: &str) -> WindowConfig {
@@ -251,5 +309,33 @@ mod tests {
         assert_eq!(load(&dir), second);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_parse_defaults_and_roundtrip() {
+        assert_eq!(parse_settings(""), Settings::default());
+        assert_eq!(
+            parse_settings("hibernate_after_sec=1800\n"),
+            Settings {
+                hibernate_after_sec: 1800
+            }
+        );
+        assert_eq!(
+            parse_settings("garbage=1\nhibernate_after_sec=oops\n"),
+            Settings::default()
+        );
+        let dir = unique_temp_dir("settings");
+        let settings = Settings {
+            hibernate_after_sec: 42,
+        };
+        save_settings_atomic(&dir, &settings).expect("save settings");
+        assert_eq!(load_settings(&dir), settings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_missing_file_is_defaults() {
+        let dir = unique_temp_dir("settings-missing");
+        assert_eq!(load_settings(&dir), Settings::default());
     }
 }

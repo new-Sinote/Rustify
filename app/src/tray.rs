@@ -39,6 +39,7 @@ pub const TRAY_ICON_ID: u32 = 1;
 /// Actions the tray invokes on the STA thread.
 pub struct TrayCallbacks {
     pub on_show: Rc<dyn Fn()>,
+    pub on_unload: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
 }
 
@@ -177,11 +178,19 @@ impl TrayIcon {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        let unload_wide: Vec<u16> = "Unload player"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let quit_wide: Vec<u16> = "Quit".encode_utf16().chain(std::iter::once(0)).collect();
 
         // SAFETY: `menu` is the valid HMENU just created above and `show_wide` is a live NUL-terminated local read synchronously; `MF_STRING` stores the text with numeric command id 1.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(show_wide.as_ptr()));
+        }
+        // SAFETY: `menu` is still valid; `unload_wide` is a live NUL-terminated local read synchronously; numeric command id 3.
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(unload_wide.as_ptr()));
         }
         // SAFETY: `menu` is still valid; `MF_SEPARATOR` ignores the text pointer and command id, so a null PCWSTR and id 0 are the documented values.
         unsafe {
@@ -234,6 +243,7 @@ impl TrayIcon {
 
         match cmd {
             1 => (self.callbacks.on_show)(),
+            3 => (self.callbacks.on_unload)(),
             2 => (self.callbacks.on_quit)(),
             _ => {}
         }

@@ -153,6 +153,14 @@ impl Core {
                     logging::log("memory=wake (policy)");
                 }
             }
+            MemoryAction::Hibernate => {
+                if self.quit_latched.get() {
+                    return;
+                }
+                if self.with_webview(|host| host.hibernate()).is_some() {
+                    logging::log("memory=hibernate (policy)");
+                }
+            }
         }
     }
 
@@ -171,6 +179,7 @@ impl Core {
         let hwnd = self.hwnd();
         if !hwnd.0.is_null() {
             platform::kill_timer(hwnd, memory::TIMER_ID);
+            platform::kill_timer(hwnd, webview::ENV_RECREATE_TIMER_ID);
         }
     }
 
@@ -217,7 +226,7 @@ impl Core {
         let hwnd = self.hwnd();
         logging::log("close_button_hidden");
         config::save_window_state(hwnd, &self.data_dir);
-        let action = self.policy.borrow_mut().on_hidden();
+        let action = self.policy.borrow_mut().on_hidden(Instant::now());
         self.hidden.set(true);
         if self.with_webview(|host| host.hide_to_tray(hwnd)).is_none() {
             // WebView2 not ready/failed: still hide the window so close
@@ -238,18 +247,52 @@ impl Core {
         if self.minimized.replace(true) {
             return;
         }
-        let action = self.policy.borrow_mut().on_minimized();
+        let action = self.policy.borrow_mut().on_minimized(Instant::now());
         self.with_webview(|host| host.set_visible(false));
         self.apply_action(action);
         self.rearm_timer();
     }
 
+    /// Explicit unload (tray "Unload player"): usable only while paused
+    /// and never after the quit latch. A visible/minimized window is
+    /// hidden to the tray first so placement and hidden state stay
+    /// consistent; the policy is then parked for the rebuild wake path.
+    fn unload_player(&self) {
+        if self.quit_latched.get() {
+            logging::log("unload_refused reason=quit_latched");
+            return;
+        }
+        if self.policy.borrow().playing() {
+            logging::log("unload_refused reason=playing");
+            return;
+        }
+        if self.with_webview(|host| host.is_hibernated()).unwrap_or(false) {
+            logging::log("unload_done reason=already_hibernated");
+            return;
+        }
+        if !self.hidden.get() {
+            self.hide_to_tray();
+        }
+        logging::log("unload_requested");
+        if self.with_webview(|host| host.hibernate()).is_some() {
+            logging::log("unload=complete");
+        }
+        self.rearm_timer();
+    }
+
     /// Un-minimize transition: policy wake first, then visible again.
+    /// A hibernated webview cannot be resumed, so rebuild it instead.
     fn on_unminimized(&self) {
         let action = self.policy.borrow_mut().on_unminimized(Instant::now());
         self.minimized.set(false);
         self.apply_action(action);
-        self.with_webview(|host| host.restore_from_minimize());
+        if self.with_webview(|host| host.is_hibernated()).unwrap_or(false) {
+            self.with_webview(|host| {
+                host.rebuild();
+            });
+        } else {
+            self.with_webview(|host| host.restore_from_minimize());
+        }
         self.rearm_timer();
     }
 
@@ -266,6 +309,24 @@ impl Core {
         self.apply_action(action);
         self.hidden.set(false);
         self.minimized.set(false);
+        if self.with_webview(|host| host.is_hibernated()).unwrap_or(false) {
+            // Suspended/hibernated are distinct: suspension resumes in
+            // `wake()` above, but a closed controller must be rebuilt.
+            // Show the native shell now; the rebuilt page paints when ready.
+            self.with_webview(|host| {
+                host.rebuild();
+            });
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE};
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+            }
+            self.rearm_timer();
+            return;
+        }
         if self.with_webview(|host| host.restore(hwnd)).is_none() {
             // SAFETY: same main-window invariant as the hide fallback.
             unsafe {
@@ -395,6 +456,11 @@ pub fn run() -> i32 {
     let _ = &bench_cdp;
 
     let window_config = config::load(&data_dir);
+    let settings = config::load_settings(&data_dir);
+    logging::log(format!(
+        "settings hibernate_after_sec={}",
+        settings.hibernate_after_sec
+    ));
 
     // Single instance (Phase 2, verified): a second launch asks the primary
     // to restore itself via posted message — so the WebView2 restore
@@ -431,6 +497,11 @@ pub fn run() -> i32 {
     };
 
     let core = Rc::new(Core::new(data_dir.clone()));
+    core.policy.borrow_mut().set_hibernate_after(
+        Instant::now(),
+        (settings.hibernate_after_sec > 0)
+            .then(|| std::time::Duration::from_secs(settings.hibernate_after_sec)),
+    );
 
     // --- Window event handlers (STA thread only) ------------------------
     let events = {
@@ -582,10 +653,14 @@ pub fn run() -> i32 {
     // --- Tray icon (Phase 4) ---------------------------------------------
     // Show -> restore (full sequence) ; Quit -> latch-first (see Core).
     let show_core = core.clone();
+    let unload_core = core.clone();
     let quit_core = core.clone();
     let tray_callbacks = TrayCallbacks {
         on_show: Rc::new(move || {
             show_core.restore();
+        }),
+        on_unload: Rc::new(move || {
+            unload_core.unload_player();
         }),
         on_quit: Rc::new(move || {
             quit_core.tray_quit();
