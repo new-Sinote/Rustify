@@ -132,7 +132,19 @@ impl Core {
         match action {
             MemoryAction::None => {}
             MemoryAction::Park => {
-                if self.with_webview(|host| host.park()).is_some() {
+                // Tray-hidden (long background): LOW-trim then suspend
+                // (frozen timers, resident collapses and cannot creep).
+                // Minimized/visible-paused (transient): LOW level only —
+                // measured fastest trim at short horizons, and suspend
+                // is impossible while visible anyway. (`suspend()` falls
+                // back to LOW inside the host on any failure, and
+                // `wake()` resumes-or-NORMALs symmetrically.)
+                let acted = if self.hidden.get() {
+                    self.with_webview(|host| host.suspend())
+                } else {
+                    self.with_webview(|host| host.park())
+                };
+                if acted.is_some() {
                     logging::log("memory=park (policy)");
                 }
             }

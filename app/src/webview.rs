@@ -21,7 +21,8 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler,
 };
 use windows::core::{Interface as _, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -40,7 +41,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2ProcessFailedEventArgs, ICoreWebView2Settings, ICoreWebView2Settings2,
     ICoreWebView2Settings3, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings9,
-    ICoreWebView2_19, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -226,6 +227,10 @@ struct HostInner {
     env_folder: std::path::PathBuf,
     env_options: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions,
     browser_arguments: String,
+    /// True after a successful `TrySuspend` until `Resume`/auto-resume
+    /// syncs it. Only consulted by `wake()` (which re-queries the real
+    /// state via `IsSuspended` when available).
+    suspended: bool,
 }
 
 const ENV_RECREATE_MAX_ATTEMPTS: u32 = 3;
@@ -318,6 +323,7 @@ impl WebViewHost {
             browser_arguments: config.browser_arguments.clone(),
             env_recreate_attempts_left: ENV_RECREATE_MAX_ATTEMPTS,
             env_recreate_timer_id: 0,
+            suspended: false,
         }));
 
         let options = CoreWebView2EnvironmentOptions::default();
@@ -418,7 +424,9 @@ impl WebViewHost {
     }
 
     pub fn restore(&self, hwnd: HWND) {
-        self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
+        // Resume-before-visible when suspended (Resume restores NORMAL
+        // internally); otherwise the plain NORMAL level.
+        self.wake();
         self.set_visible(true);
         // SAFETY: `hwnd` is the caller-owned main window handle on the
         // STA thread; showing it has no other precondition. Minimized
@@ -437,26 +445,157 @@ impl WebViewHost {
         self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, "low");
     }
 
-    pub fn wake(&self) {
-        self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
-    }
-
-    fn set_memory_level(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, label: &str) {
+    /// Suspend the hidden webview (sleeping-tab semantics): script
+    /// timers/animations pause and the OS may reuse renderer memory.
+    /// Precondition: controller invisible and page not playing (the
+    /// policy guarantees both; `TrySuspend` itself reports failure
+    /// best-effort). On any failure we fall back to memory-level LOW so
+    /// the hidden+paused state still trims.
+    pub fn suspend(&self) {
+        if self.inner.borrow().suspended {
+            return;
+        }
         let webview = self.inner.borrow().webview.clone();
         let Some(webview) = webview else {
             return;
         };
-        let core19: Option<ICoreWebView2_19> = webview.cast().ok();
-        let Some(core19) = core19 else {
+        let core3: ICoreWebView2_3 = match webview.cast() {
+            Ok(c) => c,
+            Err(_) => {
+                logging::log("suspend=unavailable (no ICoreWebView2_3), falling back to LOW");
+                self.park();
+                return;
+            }
+        };
+        // Trim first while the renderer can still run its purge code
+        // (measured: a frozen renderer's working set lingers until OS
+        // pressure reuses it, while LOW expels it within seconds), then
+        // suspend to freeze timers so the trimmed state cannot creep
+        // back. `TrySuspend` re-asserts LOW internally; `wake()` only
+        // ever Resumes-or-NORMALs based on the queried suspended state,
+        // so the two never fight over the level.
+        self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, "low");
+        let inner = self.inner.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(
+            move |error: windows::core::Result<()>, is_successful: bool| {
+                match error {
+                    Err(e) => {
+                        logging::log(format!("suspend_error code={:#x}, falling back to LOW", e.code().0));
+                        inner.borrow_mut().suspended = false;
+                        apply_memory_level(&inner, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, "low");
+                    }
+                    Ok(()) if is_successful => {
+                        inner.borrow_mut().suspended = true;
+                        logging::log("suspend=ok");
+                    }
+                    Ok(()) => {
+                        logging::log("suspend=failed (best-effort), falling back to LOW");
+                        inner.borrow_mut().suspended = false;
+                        apply_memory_level(&inner, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, "low");
+                    }
+                }
+                Ok(())
+            },
+        ));
+        // SAFETY: `core3` is a live cast from this host's webview on the
+        // STA thread; the handler is a COM object the runtime AddRefs
+        // for the async completion (same pattern as PF recovery).
+        // Controller must already be invisible (`set_visible(false)` ran
+        // before this is called); otherwise the call fails sync with
+        // ERROR_INVALID_STATE and we fall back to LOW.
+        match unsafe { core3.TrySuspend(&handler) } {
+            Ok(()) => logging::log("suspend=requested"),
+            Err(e) => {
+                logging::log(format!("suspend_call_error code={:#x}, falling back to LOW", e.code().0));
+                self.park();
+            }
+        }
+    }
+
+    /// Resume a suspended webview (also restores NORMAL internally).
+    /// Harmless when not suspended.
+    pub fn resume(&self) {
+        let webview = self.inner.borrow().webview.clone();
+        let Some(webview) = webview else {
             return;
         };
-        // SAFETY: `core19` is a live `ICoreWebView2_19` cast from this
-        // host's own webview on the STA thread.
-        let result = unsafe { core19.SetMemoryUsageTargetLevel(level) };
-        match result {
-            Ok(()) => logging::log(format!("memory={label} ok")),
-            Err(e) => logging::log(format!("memory={label} error={e}")),
+        let core3: ICoreWebView2_3 = match webview.cast() {
+            Ok(c) => c,
+            Err(_) => {
+                self.inner.borrow_mut().suspended = false;
+                self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
+                return;
+            }
+        };
+        // SAFETY: live cast on the STA thread (see `suspend`).
+        match unsafe { core3.Resume() } {
+            Ok(()) => {
+                self.inner.borrow_mut().suspended = false;
+                logging::log("resume=ok");
+            }
+            Err(e) => {
+                logging::log(format!("resume_error code={:#x}", e.code().0));
+                self.inner.borrow_mut().suspended = false;
+                self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
+            }
         }
+    }
+
+    /// Best-effort real suspended state from the runtime (visibility
+    /// changes auto-resume behind our back, so the cached flag alone
+    /// is not authoritative).
+    fn query_suspended(&self) -> Option<bool> {
+        let webview = self.inner.borrow().webview.clone()?;
+        let core3: ICoreWebView2_3 = webview.cast().ok()?;
+        let mut suspended = BOOL(0);
+        // SAFETY: live cast; `&mut suspended` is a valid out slot.
+        unsafe { core3.IsSuspended(&mut suspended).ok()? };
+        Some(suspended.as_bool())
+    }
+
+    pub fn wake(&self) {
+        match self.query_suspended() {
+            Some(true) => self.resume(),
+            Some(false) => {
+                self.inner.borrow_mut().suspended = false;
+                self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
+            }
+            None => {
+                if self.inner.borrow().suspended {
+                    self.resume();
+                } else {
+                    self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
+                }
+            }
+        }
+    }
+
+    fn set_memory_level(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, label: &str) {
+        apply_memory_level(&self.inner, level, label);
+    }
+}
+
+/// Apply `MemoryUsageTargetLevel` to the stored webview (if any).
+/// Free-function form so async completion handlers can reuse it.
+fn apply_memory_level(
+    inner: &Rc<RefCell<HostInner>>,
+    level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL,
+    label: &str,
+) {
+    let webview = inner.borrow().webview.clone();
+    let Some(webview) = webview else {
+        return;
+    };
+    let core19: Option<ICoreWebView2_19> = webview.cast().ok();
+    let Some(core19) = core19 else {
+        return;
+    };
+    // SAFETY: `core19` is a live `ICoreWebView2_19` cast from this
+    // host's own webview on the STA thread.
+    let result = unsafe { core19.SetMemoryUsageTargetLevel(level) };
+    match result {
+        Ok(()) => logging::log(format!("memory={label} ok")),
+        Err(e) => logging::log(format!("memory={label} error={e}")),
     }
 }
 
@@ -716,6 +855,7 @@ fn on_webview_ready(
     let (devtools_enabled, start_url, on_page_loaded, on_audio_changed) = {
         let mut guard = inner.borrow_mut();
         guard.webview = Some(webview.clone());
+        guard.suspended = false;
         (
             guard.devtools_enabled,
             guard.start_url.clone(),
@@ -1089,6 +1229,7 @@ fn on_webview_ready(
                 let mut guard = pf_inner.borrow_mut();
                 let old = guard.controller.take();
                 guard.webview = None;
+                guard.suspended = false;
                 if browser_exited {
                     // Dead environment: drop it before recreating.
                     guard.env = None;
