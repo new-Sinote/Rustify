@@ -964,10 +964,13 @@ fn popup_window_rect(main_hwnd: HWND) -> (i32, i32, i32, i32) {
 }
 
 /// Open the dedicated sign-in popup window for an OAuth provider
-/// URL and navigate its own controller there. No-op (logged) if a
-/// popup is already open or the environment is gone. The popup
-/// closes itself via `complete_signin_popup` on return to Spotify,
-/// or via its close button / `teardown_signin_popup`.
+/// URL and navigate its own controller there. If a popup is
+/// already open, raise and focus it instead of doing nothing (the
+/// user may have Alt+Tabbed away or lost it behind the main
+/// window; the intercepted main-view navigation is still cancelled
+/// by the caller). The popup closes itself via
+/// `complete_signin_popup` on return to Spotify, or via its close
+/// button / `teardown_signin_popup`.
 fn open_signin_popup(inner: &Rc<RefCell<HostInner>>, uri: &str) {
     let (env, main_hwnd) = {
         let guard = inner.borrow();
@@ -977,8 +980,25 @@ fn open_signin_popup(inner: &Rc<RefCell<HostInner>>, uri: &str) {
         logging::log("popup_open_failed reason=no_env");
         return;
     };
-    if inner.borrow().popup.is_some() {
-        logging::log(format!("popup_already_open host={}", host_of(uri)));
+    let existing_hwnd = {
+        let guard = inner.borrow();
+        guard.popup.as_ref().map(|p| p.hwnd)
+    };
+    if let Some(hwnd) = existing_hwnd {
+        // Already open (maybe minimized or behind the main window
+        // after Alt+Tab): restore + raise + focus instead of
+        // silently swallowing the user's sign-in click.
+        logging::log(format!(
+            "popup_already_open-raised host={}",
+            host_of(uri)
+        ));
+        // SAFETY: `hwnd` is the live popup window created below on
+        // this thread; these calls take it by value.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
         return;
     }
     // SAFETY: null module asks for the current process handle; failure returns Err.
@@ -1026,7 +1046,10 @@ fn open_signin_popup(inner: &Rc<RefCell<HostInner>>, uri: &str) {
             y,
             w,
             h,
-            None,
+            // Owned by the main window: stays above it in z-order,
+            // groups with it on the taskbar/Alt+Tab, and minimizes
+            // together with it instead of getting lost behind it.
+            Some(main_hwnd),
             None,
             Some(instance),
             Some(inner_ptr as *const c_void),
