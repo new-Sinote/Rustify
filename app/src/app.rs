@@ -161,6 +161,17 @@ impl Core {
                     logging::log("memory=hibernate (policy)");
                 }
             }
+            MemoryAction::Sleep => {
+                if self.quit_latched.get() {
+                    return;
+                }
+                // Window stays on screen; the controller hides and the
+                // webview suspends. Any input wakes it (see
+                // `on_user_input`) before the user needs the page.
+                self.with_webview(|host| host.set_visible(false));
+                self.with_webview(|host| host.suspend());
+                logging::log("memory=sleep (policy)");
+            }
         }
     }
 
@@ -278,6 +289,18 @@ impl Core {
             logging::log("unload=complete");
         }
         self.rearm_timer();
+    }
+
+    /// Any user input while the player is sleeping: wake first, then
+    /// re-present the controller so the click/keystroke lands on a live
+    /// page. No-op unless sleeping (checked by the policy).
+    fn on_user_input(&self) {
+        let action = self.policy.borrow_mut().on_input(Instant::now());
+        if action == MemoryAction::Wake {
+            self.apply_action(action);
+            self.with_webview(|host| host.set_visible(true));
+            self.rearm_timer();
+        }
     }
 
     /// Un-minimize transition: policy wake first, then visible again.
@@ -458,8 +481,8 @@ pub fn run() -> i32 {
     let window_config = config::load(&data_dir);
     let settings = config::load_settings(&data_dir);
     logging::log(format!(
-        "settings hibernate_after_sec={}",
-        settings.hibernate_after_sec
+        "settings hibernate_after_sec={} sleep_after_sec={}",
+        settings.hibernate_after_sec, settings.sleep_after_sec
     ));
 
     // Single instance (Phase 2, verified): a second launch asks the primary
@@ -502,6 +525,11 @@ pub fn run() -> i32 {
         (settings.hibernate_after_sec > 0)
             .then(|| std::time::Duration::from_secs(settings.hibernate_after_sec)),
     );
+    core.policy.borrow_mut().set_sleep_after(
+        Instant::now(),
+        (settings.sleep_after_sec > 0)
+            .then(|| std::time::Duration::from_secs(settings.sleep_after_sec)),
+    );
 
     // --- Window event handlers (STA thread only) ------------------------
     let events = {
@@ -513,6 +541,7 @@ pub fn run() -> i32 {
         let restore_core = core.clone();
         let minimized_core = core.clone();
         let unminimized_core = core.clone();
+        let input_core = core.clone();
         let session_core = core.clone();
         let tray_core = core.clone();
         let _ = c; // (single owner below; kept clones are explicit)
@@ -566,6 +595,9 @@ pub fn run() -> i32 {
             })),
             unminimized: Some(Box::new(move |_hwnd: HWND| {
                 unminimized_core.on_unminimized();
+            })),
+            user_input: Some(Box::new(move |_hwnd: HWND| {
+                input_core.on_user_input();
             })),
         }
     };

@@ -29,8 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION,
     NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_NCCALCSIZE, WM_NCCREATE, WM_QUERYENDSESSION, WM_SHOWWINDOW,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_DESTROY, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYCAPTION};
 
@@ -73,6 +74,9 @@ pub struct WindowEvents {
     /// Invoked on the transition out of minimized (first non-minimized
     /// `WM_SIZE` after a minimized state), before `bounds_changed`.
     pub unminimized: Option<HWndHandler>,
+    /// Invoked on user input (mouse/keyboard/focus) while the app may
+    /// be sleeping the player; the app no-ops unless sleeping.
+    pub user_input: Option<HWndHandler>,
 }
 
 struct WindowState {
@@ -586,6 +590,21 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             // SAFETY: standard default handling for an unclaimed tray message.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        // User input wakes a sleeping player (app no-ops otherwise).
+        // Notify first, then standard handling so the click/keystroke
+        // itself still reaches the window (and, once woken, the page).
+        msg if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_KEYDOWN
+                | WM_SYSKEYDOWN | WM_SETFOCUS
+        ) =>
+        {
+            if let Some(handler) = state.events.user_input.as_mut() {
+                handler(hwnd);
+            }
+            // SAFETY: standard default handling for OS-dispatched messages on a valid HWND.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         // Allow session end; any cleanup belongs in WM_ENDSESSION.

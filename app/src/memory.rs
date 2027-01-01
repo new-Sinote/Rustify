@@ -38,6 +38,10 @@ pub enum MemoryAction {
     /// Tear the webview down entirely (hidden+paused idle timeout or
     /// explicit user unload). The app rebuilds it on show.
     Hibernate,
+    /// Visible-idle sleep: controller becomes invisible and the
+    /// webview suspends (paused foreground, no input for the
+    /// configured stretch). Input or show wakes it.
+    Sleep,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +58,13 @@ pub struct TrimPolicy {
     /// explicit tray unload still works). Set from user settings.
     hibernate_after: Option<Duration>,
     hibernate_due: Option<Instant>,
+    /// Visible-idle sleep delay while paused+visible+parked;
+    /// `None` = off. Input (or play/show) wakes a sleeping player.
+    sleep_after: Option<Duration>,
+    sleep_due: Option<Instant>,
+    /// True while the visible-idle sleep is applied. Distinct from
+    /// `hidden`: the window stays visible; only the controller hides.
+    sleeping: bool,
 }
 
 impl TrimPolicy {
@@ -95,6 +106,42 @@ impl TrimPolicy {
         }
     }
 
+    /// Configure (or disable) visible-idle sleep. When enabling while
+    /// already parked+paused+visible, the idle clock starts now.
+    pub fn set_sleep_after(&mut self, now: Instant, after: Option<Duration>) {
+        self.sleep_after = after;
+        self.sleep_due = None;
+        self.arm_sleep(now);
+    }
+
+    /// Arm the sleep deadline iff paused, visible (not hidden or
+    /// already sleeping), and parked at LOW.
+    fn arm_sleep(&mut self, now: Instant) {
+        if let Some(after) = self.sleep_after {
+            if !self.hidden && !self.sleeping && self.parked && !self.playing {
+                self.sleep_due = Some(now + after);
+            }
+        }
+    }
+
+    /// User input (mouse/keyboard/focus) while sleeping: wake the
+    /// player and restart the idle clock from now.
+    pub fn on_input(&mut self, now: Instant) -> MemoryAction {
+        if !self.sleeping {
+            return MemoryAction::None;
+        }
+        self.sleeping = false;
+        self.parked = false;
+        self.sleep_due = None;
+        self.pause_due = Some(now + PAUSE_DEBOUNCE);
+        MemoryAction::Wake
+    }
+
+    /// True while visible-idle sleep is applied.
+    pub fn sleeping(&self) -> bool {
+        self.sleeping
+    }
+
     /// WebView finished loading a page: schedule the hydrate park in case
     /// nothing starts playing (a login page never plays audio). While
     /// hidden+paused there is nothing to wait for: park immediately.
@@ -129,6 +176,8 @@ impl TrimPolicy {
             self.pause_due = None;
             self.hydrate_due = None;
             self.hibernate_due = None;
+            self.sleep_due = None;
+            self.sleeping = false;
             if self.parked {
                 self.parked = false;
                 return MemoryAction::Wake;
@@ -157,6 +206,8 @@ impl TrimPolicy {
     /// must stay NORMAL). While paused: park immediately.
     pub fn on_hidden(&mut self, now: Instant) -> MemoryAction {
         self.hidden = true;
+        self.sleeping = false;
+        self.sleep_due = None;
         self.hydrate_due = None;
         self.pause_due = None;
         self.hibernate_due = None;
@@ -182,6 +233,8 @@ impl TrimPolicy {
     /// it was parked. Deadlines restart from the current playing state.
     pub fn on_shown(&mut self, now: Instant) -> MemoryAction {
         self.hidden = false;
+        self.sleeping = false;
+        self.sleep_due = None;
         let was_parked = self.parked;
         self.parked = false;
         self.hibernate_due = None;
@@ -212,6 +265,13 @@ impl TrimPolicy {
             self.hydrate_due = None;
             self.pause_due = None;
             self.hibernate_due = None;
+            self.sleep_due = None;
+            self.sleeping = false;
+            return MemoryAction::None;
+        }
+        if self.sleeping {
+            // Only input (on_input), play, or show can end sleep; the
+            // hibernate deadline is armed by on_hidden instead.
             return MemoryAction::None;
         }
         if self.hidden {
@@ -235,7 +295,15 @@ impl TrimPolicy {
             self.hydrate_due = None;
             self.pause_due = None;
             self.parked = true;
+            self.arm_sleep(now);
             return MemoryAction::Park;
+        }
+        if let Some(due) = self.sleep_due {
+            if now >= due {
+                self.sleep_due = None;
+                self.sleeping = true;
+                return MemoryAction::Sleep;
+            }
         }
         MemoryAction::None
     }
@@ -244,19 +312,23 @@ impl TrimPolicy {
     /// hidden — the app must not arm a memory timer in those states
     /// (hidden parking is immediate, not debounced).
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.playing {
+        if self.playing || self.sleeping {
             return None;
         }
         if self.hidden {
             // Only a hibernate deadline can be pending while hidden.
             return self.hibernate_due;
         }
-        match (self.hydrate_due, self.pause_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let mut best: Option<Instant> = None;
+        for due in [self.hydrate_due, self.pause_due, self.sleep_due] {
+            if let Some(d) = due {
+                best = Some(match best {
+                    Some(b) => b.min(d),
+                    None => d,
+                });
+            }
         }
+        best
     }
 }
 
@@ -562,6 +634,76 @@ mod tests {
             MemoryAction::None
         );
         assert_eq!(policy.next_deadline(), None);
+    }
+
+    #[test]
+    fn sleep_after_visible_idle_and_input_wakes() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.set_sleep_after(start, Some(Duration::from_secs(60)));
+        policy.on_page_loaded(start);
+        // Hydrate park at 30s arms the sleep clock.
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(30)),
+            MemoryAction::Park
+        );
+        assert_eq!(
+            policy.next_deadline(),
+            Some(start + Duration::from_secs(90))
+        );
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(89)),
+            MemoryAction::None
+        );
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(90)),
+            MemoryAction::Sleep
+        );
+        assert!(policy.sleeping());
+        // Sleeping: no deadlines, hibernate never fires from here.
+        assert_eq!(policy.next_deadline(), None);
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(36000)),
+            MemoryAction::None
+        );
+        // Input wakes and restarts the pause debounce.
+        let woke_at = start + Duration::from_secs(100);
+        assert_eq!(policy.on_input(woke_at), MemoryAction::Wake);
+        assert!(!policy.sleeping());
+        assert_eq!(
+            policy.next_deadline(),
+            Some(woke_at + PAUSE_DEBOUNCE)
+        );
+        // Input while not sleeping is a no-op (deadline stands).
+        assert_eq!(policy.on_input(woke_at), MemoryAction::None);
+    }
+
+    #[test]
+    fn sleep_disabled_by_default_and_play_cancels() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.on_page_loaded(start);
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(30)),
+            MemoryAction::Park
+        );
+        assert_eq!(policy.next_deadline(), None);
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(86400)),
+            MemoryAction::None
+        );
+        assert!(!policy.sleeping());
+
+        // Play cancels a pending sleep; show also ends an active sleep.
+        let mut policy = TrimPolicy::new();
+        policy.set_sleep_after(start, Some(Duration::from_secs(10)));
+        policy.on_page_loaded(start);
+        policy.on_audio_changed(start + Duration::from_secs(5), true);
+        assert_eq!(
+            policy.poll(start + Duration::from_secs(3600)),
+            MemoryAction::None
+        );
+        assert!(!policy.sleeping());
     }
 
     #[test]

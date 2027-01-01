@@ -58,17 +58,22 @@ pub fn load(data_dir: &Path) -> WindowConfig {
 
 /// User settings (`settings.txt`, sibling of `window.txt`).
 /// `hibernate_after_sec == 0` means auto-hibernate is off (the explicit
-/// tray "Unload player" action always works). Any parse failure falls
+/// tray "Unload player" action always works).
+/// `sleep_after_sec == 0` means visible-idle sleep is off; when set, a
+/// paused foreground player with no input for that long hides the
+/// controller and suspends (any input wakes it). Any parse failure falls
 /// back field-by-field to defaults, mirroring `window.txt` handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub hibernate_after_sec: u64,
+    pub sleep_after_sec: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             hibernate_after_sec: 0,
+            sleep_after_sec: 0,
         }
     }
 }
@@ -89,9 +94,14 @@ pub fn load_settings(data_dir: &Path) -> Settings {
 pub fn parse_settings(text: &str) -> Settings {
     let mut settings = Settings::default();
     for line in text.lines() {
-        if let Some(value) = line.trim().strip_prefix("hibernate_after_sec=") {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("hibernate_after_sec=") {
             if let Ok(n) = value.trim().parse::<u64>() {
                 settings.hibernate_after_sec = n;
+            }
+        } else if let Some(value) = line.strip_prefix("sleep_after_sec=") {
+            if let Ok(n) = value.trim().parse::<u64>() {
+                settings.sleep_after_sec = n;
             }
         }
     }
@@ -99,7 +109,10 @@ pub fn parse_settings(text: &str) -> Settings {
 }
 
 pub fn format_settings(settings: &Settings) -> String {
-    format!("hibernate_after_sec={}\n", settings.hibernate_after_sec)
+    format!(
+        "hibernate_after_sec={}\nsleep_after_sec={}\n",
+        settings.hibernate_after_sec, settings.sleep_after_sec
+    )
 }
 
 /// Persist settings atomically (temp file + rename, like `window.txt`).
@@ -317,7 +330,8 @@ mod tests {
         assert_eq!(
             parse_settings("hibernate_after_sec=1800\n"),
             Settings {
-                hibernate_after_sec: 1800
+                hibernate_after_sec: 1800,
+                sleep_after_sec: 0,
             }
         );
         assert_eq!(
@@ -327,6 +341,7 @@ mod tests {
         let dir = unique_temp_dir("settings");
         let settings = Settings {
             hibernate_after_sec: 42,
+            sleep_after_sec: 7,
         };
         save_settings_atomic(&dir, &settings).expect("save settings");
         assert_eq!(load_settings(&dir), settings);
