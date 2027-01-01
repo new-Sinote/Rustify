@@ -83,6 +83,18 @@ CPU while playing was about **2%** of all cores in the foreground and **0.14%** 
 
 **v0.4.1 memory improvements:** On top of the v0.4.0 baseline above, v0.4.1 suspends the WebView2 player when it is paused and hidden in the tray (measured ~15 MB PSS for the whole tree, versus ~150 MB PSS for the old low-memory park), treats minimizing like hiding, and never parks or suspends the player while audio is playing — hiding to tray mid-track now leaves playback untouched. Two further savings are opt-in via `settings.txt` next to `window.txt` (both default to `0` = off): `hibernate_after_sec` fully closes the player after that many idle hidden seconds (tray → **Unload player** does the same on demand; the session/profile is kept and the player rebuilds on show, ~1 s on the test machine), and `sleep_after_sec` suspends a paused foreground player after that much input idle (any click or key wakes it instantly). Full before/after numbers, methods, and caveats are in [docs/RAM_REDUCTION.md](docs/RAM_REDUCTION.md).
 
+**Same-tool comparison:** The v0.4.0 table above used the previous measurement harness, so its PSS values run lower and aren't directly comparable with newer figures. Measured with one tool (`bench/memory/measure-tree.ps1`, whole process tree), the before/after is:
+
+| State (PSS) | v0.4.0 | v0.4.1 |
+|---|---:|---:|
+| Minimized while paused (+5 s) | 640 → 635 MB (no-op) | 716 → 403 MB (parks) |
+| Hidden in tray, paused, long idle | 171 MB, creeping up (444 MB commit) | ~15 MB suspended, stable |
+| Hidden, hibernated (opt-in) | session always kept | 5.7 MB / 2.8 MB commit, 1 process |
+| Paused foreground, asleep (opt-in) | — | ~18 MB |
+| Playing, signed-in (live) | — | 529–546 MB foreground; hiding mid-track leaves playback untouched |
+
+Playing itself is intentionally unchanged — the active renderer is never trimmed while audio is playing, because that can glitch sound. The savings are in every not-listening state: minimized, tray-hidden, idle, and hibernated.
+
 <details>
 <summary><strong>How to read these numbers</strong></summary>
 
