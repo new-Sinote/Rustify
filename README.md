@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner.png" width="100%" alt="Rustify: powered by Rust">
+  <img src="docs/images/social/rustify-social-preview.png" width="100%" alt="Rustify: Spotify, in its own window">
 </p>
 
 <p align="center">
