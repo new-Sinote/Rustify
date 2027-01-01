@@ -6,7 +6,7 @@
 
 **How to read this log:** per attempt — change + why, sources, commands run, RAM before/after, test results, kept/reverted. Full per-state before/after numbers in §3 (baseline) and each attempt's Measurement. Commands below assume the MSVC environment: `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` then `%USERPROFILE%\.cargo\bin\cargo.exe` (rustup + VS Build Tools were installed for this work; neither existed on the machine before).
 
-**Commits:** `a78a66b` (Attempt 0) → `5390dc9` (Attempt 1) → `e8c147a` (Attempt 2) → `5033e6a` (Attempt 3) → `ce7fa3f` (Attempt 4) → `45c45ab` (Attempt 5). The deleted `bench/**`, `spike/**`, `docs/PERFORMANCE_RESEARCH.md` etc. in `git status` predate this work and were deliberately never staged.
+**Commits:** `a78a66b` (Attempt 0) → `5390dc9` (Attempt 1) → `e8c147a` (Attempt 2) → `5033e6a` (Attempt 3) → `ce7fa3f` (Attempt 4) → `45c45ab` (Attempt 5) → `d7be164` (log backfill) → `dc6c02c` (§5 live session). Shipped in **Rustify v0.4.1**. The deleted `bench/**`, `spike/**`, `docs/PERFORMANCE_RESEARCH.md` etc. in `git status` predate this work and were deliberately never staged.
 
 **Status at last entry:** Attempt 5 KEPT; loop stopped because the remaining candidates are all judged <2% or negative (see "Remaining ideas" in Attempt 5's follow-ups and the research doc §11.3/§12) — i.e. the stop rule (last three ideas each <2%) was met on paper for the flag/trim family, and every significant lifecycle state now has a measured mechanism.
 

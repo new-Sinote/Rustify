@@ -127,7 +127,12 @@ if (-not $Makensis -or -not (Test-Path $Makensis)) {
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$setup = Join-Path $distDir "Rustify-0.4.0-x64-setup.exe"
+# Single source of truth for the release version: the NSIS APP_VERSION
+# define (its OutFile name is built from the same value).
+$nsiText = Get-Content (Join-Path $installerDir "rustify.nsi") -Raw
+if ($nsiText -notmatch '!define APP_VERSION "([^"]+)"') { throw "APP_VERSION not found in rustify.nsi" }
+$appVersion = $Matches[1]
+$setup = Join-Path $distDir "Rustify-$appVersion-x64-setup.exe"
 if (Test-Path $setup) { Remove-Item $setup -Force }
 
 Push-Location $installerDir

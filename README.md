@@ -73,7 +73,7 @@ Rustify also includes **uBlock Origin Lite**, the official content-blocking exte
 | Content filtering | Bundled uBlock Origin Lite with its default rulesets enabled |
 | Window | Native Windows window, custom caption on Spotify pages, native drag/double-click behavior, resize edges, and DWM shadow |
 | Authentication and errors | Standard caption retained on login, OAuth, and error pages |
-| System tray | Show Rustify or quit from the tray menu |
+| System tray | Show Rustify, unload the player, or quit from the tray menu |
 | Close to tray | Closing the window hides Rustify to the tray; playback can continue |
 | Media controls | Windows System Media Transport Controls (SMTC) integration |
 | Single instance | Prevents multiple application instances |
@@ -114,6 +114,8 @@ The measurements below are from an installed **Rustify v0.4.0** build on a Windo
 - The WebView2 renderer processes account for most of the footprint. The main renderer was measured at approximately 180–207 MB private working set; the `rustify.exe` host itself was approximately 2.1 MB.
 - Hiding Rustify while audio is playing does not immediately move the renderer to its lowest-memory state, because aggressively parking an active renderer can interrupt playback. The lifecycle policy parks when paused or when hidden and paused.
 - Measured CPU usage was approximately 2% of all cores while playing in the foreground (about 33% of one core, mostly the main renderer) and approximately 0.14% of all cores while hidden and playing.
+
+**v0.4.1 memory improvements:** On top of the v0.4.0 baseline above, v0.4.1 suspends the WebView2 player when it is paused and hidden in the tray (measured ~15 MB PSS for the whole tree, versus ~150 MB PSS for the old low-memory park), treats minimizing like hiding, and never parks or suspends the player while audio is playing — hiding to tray mid-track now leaves playback untouched. Two further savings are opt-in via `settings.txt` next to `window.txt` (both default to `0` = off): `hibernate_after_sec` fully closes the player after that many idle hidden seconds (tray → **Unload player** does the same on demand; the session/profile is kept and the player rebuilds on show, ~1 s on the test machine), and `sleep_after_sec` suspends a paused foreground player after that much input idle (any click or key wakes it instantly). Full before/after numbers, methods, and caveats are in [docs/RAM_REDUCTION.md](docs/RAM_REDUCTION.md).
 
 **These v0.4.0 figures are a Rustify baseline, not proof that Rustify uses less memory than Spotify Desktop.** A fair comparison requires both applications to be measured on the same machine, under equivalent playback and background conditions, using the same process-tree accounting method.
 
