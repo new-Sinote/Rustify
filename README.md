@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner.svg" width="100%" alt="Rustify: your music, your desktop, less overhead">
+  <img src="docs/images/banner.png" width="100%" alt="Rustify: powered by Rust">
 </p>
 
 <p align="center">
