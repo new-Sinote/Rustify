@@ -40,7 +40,7 @@
 
 > [!IMPORTANT]
 > ### 🚧 Next track: v0.5.0
-> The next chapter of Rustify is in the works. Details will land when they're ready.
+> The next chapter of Rustify is in the works. Details will land when they're ready. Stay Tuned I'm cooking 👀
 > **Watch → Custom → Releases** on this repo to hear it first.
 
 ## 🎧 Why Rustify?
