@@ -386,33 +386,40 @@ impl WebViewHost {
         }
     }
 
+    /// Toggle controller visibility without touching the window or the
+    /// memory level. Parking decisions live in `app.rs`/`memory.rs`:
+    /// hiding must never imply LOW (a playing renderer stays NORMAL).
+    pub fn set_visible(&self, visible: bool) {
+        let controller = self.inner.borrow().controller.clone();
+        if let Some(controller) = controller {
+            // SAFETY: live controller owned by this host on the STA thread.
+            let result = unsafe { controller.SetIsVisible(visible) };
+            if let Err(e) = result {
+                logging::log(format!("set_is_visible_error={e}"));
+            }
+        }
+    }
+
     pub fn hide_to_tray(&self, hwnd: HWND) {
         // SAFETY: `hwnd` is the caller-owned main window handle on the
         // STA thread; hiding it has no other precondition.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        let controller = self.inner.borrow().controller.clone();
-        if let Some(controller) = controller {
-            // SAFETY: live controller owned by this host on the STA thread.
-            let result = unsafe { controller.SetIsVisible(false) };
-            if let Err(e) = result {
-                logging::log(format!("set_is_visible_error={e}"));
-            }
-        }
-        self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, "low");
+        self.set_visible(false);
+    }
+
+    /// Un-minimize counterpart: make the controller visible again and
+    /// re-assert bounds from the restored client rect. The caller applies
+    /// the policy Wake (NORMAL) before calling this.
+    pub fn restore_from_minimize(&self) {
+        self.set_visible(true);
+        self.assert_visible_bounds();
     }
 
     pub fn restore(&self, hwnd: HWND) {
         self.set_memory_level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, "normal");
-        let controller = self.inner.borrow().controller.clone();
-        if let Some(controller) = controller {
-            // SAFETY: live controller owned by this host on the STA thread.
-            let result = unsafe { controller.SetIsVisible(true) };
-            if let Err(e) = result {
-                logging::log(format!("set_is_visible_error={e}"));
-            }
-        }
+        self.set_visible(true);
         // SAFETY: `hwnd` is the caller-owned main window handle on the
         // STA thread; showing it has no other precondition. Minimized
         // windows need `SW_RESTORE` (`SW_SHOW` alone does not

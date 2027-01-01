@@ -66,6 +66,13 @@ pub struct WindowEvents {
     /// Handled here because only `WndProc` can mutate the authoritative
     /// latch state.
     pub quit_requested: Option<HWndHandler>,
+    /// Invoked on the transition into minimized (`WM_SIZE` with
+    /// `SIZE_MINIMIZED`); the app treats minimized like tray-hidden
+    /// (controller invisible, policy hidden).
+    pub minimized: Option<HWndHandler>,
+    /// Invoked on the transition out of minimized (first non-minimized
+    /// `WM_SIZE` after a minimized state), before `bounds_changed`.
+    pub unminimized: Option<HWndHandler>,
 }
 
 struct WindowState {
@@ -492,10 +499,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
+                let was_minimized = state.minimized;
                 state.minimized = true;
+                if !was_minimized {
+                    if let Some(handler) = state.events.minimized.as_mut() {
+                        handler(hwnd);
+                    }
+                }
                 return LRESULT(0);
             }
+            let was_minimized = state.minimized;
             state.minimized = false;
+            if was_minimized {
+                if let Some(handler) = state.events.unminimized.as_mut() {
+                    handler(hwnd);
+                }
+            }
             let packed = lparam.0 as u32;
             let width = (packed & 0xFFFF) as i32;
             let height = ((packed >> 16) & 0xFFFF) as i32;

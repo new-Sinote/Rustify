@@ -2,9 +2,11 @@
 //!
 //! Adapted from upstream's trim timings (hydrate 30 s, pause-debounce 25 s)
 //! with the Phase 3 decisions applied:
-//! - Park (`MemoryUsageTargetLevel::LOW`) only when hidden-to-tray or paused
-//!   (hydrate counts as paused: no audio has played yet).
-//! - Wake (`NORMAL`) on show and on playback start.
+//! - Park (`MemoryUsageTargetLevel::LOW`) only when paused: after the
+//!   pause debounce while visible, immediately when hidden+paused
+//!   (hydrate counts as paused: no audio has played yet). Hidden or
+//!   minimized while playing never parks.
+//! - Wake (`NORMAL`) on show/unminimize and on playback start.
 //! - **No periodic trim while actively playing.** There is deliberately no
 //!   periodic deadline at all: dues exist only while paused, and a play
 //!   transition cancels every pending due. (Upstream/Reworked fired an
@@ -39,6 +41,10 @@ pub enum MemoryAction {
 pub struct TrimPolicy {
     playing: bool,
     parked: bool,
+    /// Window is not presentable: hidden to tray or minimized. While
+    /// playing this only suppresses parking (visibility is the app's
+    /// concern); while paused it parks immediately.
+    hidden: bool,
     hydrate_due: Option<Instant>,
     pause_due: Option<Instant>,
 }
@@ -58,12 +64,30 @@ impl TrimPolicy {
         self.parked
     }
 
+    /// Window is hidden-to-tray or minimized (not presentable).
+    #[allow(dead_code)] // diagnostics/tests.
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
     /// WebView finished loading a page: schedule the hydrate park in case
-    /// nothing starts playing (a login page never plays audio).
-    pub fn on_page_loaded(&mut self, now: Instant) {
-        if !self.playing {
-            self.hydrate_due = Some(now + HYDRATE_DELAY);
+    /// nothing starts playing (a login page never plays audio). While
+    /// hidden+paused there is nothing to wait for: park immediately.
+    pub fn on_page_loaded(&mut self, now: Instant) -> MemoryAction {
+        if self.playing {
+            return MemoryAction::None;
         }
+        if self.hidden {
+            self.hydrate_due = None;
+            self.pause_due = None;
+            if self.parked {
+                return MemoryAction::None;
+            }
+            self.parked = true;
+            return MemoryAction::Park;
+        }
+        self.hydrate_due = Some(now + HYDRATE_DELAY);
+        MemoryAction::None
     }
 
     /// Audio-playing state changed. Returns `Wake` only on a transition
@@ -83,24 +107,50 @@ impl TrimPolicy {
                 return MemoryAction::Wake;
             }
             MemoryAction::None
+        } else if self.hidden {
+            // Pause while hidden/minimized: nobody is watching, so the
+            // debounce is pointless — park now.
+            self.hydrate_due = None;
+            self.pause_due = None;
+            if self.parked {
+                MemoryAction::None
+            } else {
+                self.parked = true;
+                MemoryAction::Park
+            }
         } else {
             self.pause_due = Some(now + PAUSE_DEBOUNCE);
             MemoryAction::None
         }
     }
 
-    /// Window was hidden to tray (the app separately runs the full AGENTS
-    /// hide sequence, including LOW). The policy just records the parked
-    /// state and drops all deadlines while hidden.
-    pub fn on_hidden(&mut self) {
-        self.parked = true;
+    /// Window became not presentable (hidden to tray or minimized).
+    /// While playing: record hidden, park nothing (an active renderer
+    /// must stay NORMAL). While paused: park immediately.
+    pub fn on_hidden(&mut self) -> MemoryAction {
+        self.hidden = true;
         self.hydrate_due = None;
         self.pause_due = None;
+        if self.playing {
+            self.parked = false;
+            MemoryAction::None
+        } else if self.parked {
+            MemoryAction::None
+        } else {
+            self.parked = true;
+            MemoryAction::Park
+        }
+    }
+
+    /// Minimize is hidden for policy purposes.
+    pub fn on_minimized(&mut self) -> MemoryAction {
+        self.on_hidden()
     }
 
     /// Window was restored/shown again. Returns `Wake` if policy believed
     /// it was parked. Deadlines restart from the current playing state.
     pub fn on_shown(&mut self, now: Instant) -> MemoryAction {
+        self.hidden = false;
         let was_parked = self.parked;
         self.parked = false;
         self.hydrate_due = None;
@@ -116,11 +166,17 @@ impl TrimPolicy {
         }
     }
 
+    /// Window was un-minimized (taskbar restore / maximize). Same wake
+    /// semantics as `on_shown`.
+    pub fn on_unminimized(&mut self, now: Instant) -> MemoryAction {
+        self.on_shown(now)
+    }
+
     /// Timer fired: park if a pause/hydrate deadline has passed. While
     /// playing this always returns `None` and clears every due (belt and
     /// braces — dues are already cancelled on the play transition).
     pub fn poll(&mut self, now: Instant) -> MemoryAction {
-        if self.playing {
+        if self.playing || self.hidden {
             self.hydrate_due = None;
             self.pause_due = None;
             return MemoryAction::None;
@@ -136,10 +192,11 @@ impl TrimPolicy {
         MemoryAction::None
     }
 
-    /// Earliest pending deadline, if any. Always `None` while playing —
-    /// the app must not arm a memory timer in that state.
+    /// Earliest pending deadline, if any. Always `None` while playing or
+    /// hidden — the app must not arm a memory timer in those states
+    /// (hidden parking is immediate, not debounced).
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.playing {
+        if self.playing || self.hidden {
             return None;
         }
         match (self.hydrate_due, self.pause_due) {
@@ -291,20 +348,27 @@ mod tests {
     }
 
     #[test]
-    fn hidden_then_shown_wakes_and_rearms() {
+    fn hidden_while_playing_never_parks() {
         let start = t0();
         let mut policy = TrimPolicy::new();
         policy.on_audio_changed(start, true);
-        policy.on_hidden();
-        assert!(policy.parked());
+        // Hide during playback: hidden, but no park, no deadlines.
+        assert_eq!(policy.on_hidden(), MemoryAction::None);
+        assert!(policy.hidden());
+        assert!(!policy.parked());
         assert_eq!(policy.next_deadline(), None);
         assert_eq!(
+            policy.poll(start + Duration::from_secs(3600)),
+            MemoryAction::None
+        );
+        // Show again while playing: nothing to wake, still no deadlines.
+        assert_eq!(
             policy.on_shown(start + Duration::from_secs(60)),
-            MemoryAction::Wake
+            MemoryAction::None
         );
         assert!(policy.playing());
         assert!(!policy.parked());
-        // Playing after restore: still no deadlines.
+        assert!(!policy.hidden());
         assert_eq!(policy.next_deadline(), None);
     }
 
@@ -312,7 +376,9 @@ mod tests {
     fn shown_while_paused_rearms_pause_deadline() {
         let start = t0();
         let mut policy = TrimPolicy::new();
-        policy.on_hidden();
+        // Hide while paused (never played): parks immediately.
+        assert_eq!(policy.on_hidden(), MemoryAction::Park);
+        assert!(policy.parked());
         assert_eq!(
             policy.on_shown(start + Duration::from_secs(10)),
             MemoryAction::Wake
@@ -325,5 +391,94 @@ mod tests {
             policy.poll(start + Duration::from_secs(10) + PAUSE_DEBOUNCE),
             MemoryAction::Park
         );
+    }
+
+    #[test]
+    fn pause_while_hidden_parks_immediately() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.on_audio_changed(start, true);
+        assert_eq!(policy.on_hidden(), MemoryAction::None);
+        let paused_at = start + Duration::from_secs(600);
+        assert_eq!(
+            policy.on_audio_changed(paused_at, false),
+            MemoryAction::Park
+        );
+        assert!(policy.parked());
+        assert_eq!(policy.next_deadline(), None);
+        // No duplicate park from a later poll (the old bug armed a due).
+        assert_eq!(
+            policy.poll(paused_at + PAUSE_DEBOUNCE),
+            MemoryAction::None
+        );
+    }
+
+    #[test]
+    fn play_while_hidden_wakes() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.on_audio_changed(start, true);
+        policy.on_audio_changed(start + Duration::from_secs(5), false);
+        assert_eq!(policy.on_hidden(), MemoryAction::Park);
+        assert_eq!(
+            policy.on_audio_changed(start + Duration::from_secs(120), true),
+            MemoryAction::Wake
+        );
+        assert!(policy.hidden());
+        assert!(!policy.parked());
+        assert_eq!(policy.next_deadline(), None);
+    }
+
+    #[test]
+    fn minimized_while_playing_does_not_park() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.on_audio_changed(start, true);
+        assert_eq!(policy.on_minimized(), MemoryAction::None);
+        assert!(policy.hidden());
+        assert!(!policy.parked());
+        assert_eq!(policy.next_deadline(), None);
+        assert_eq!(
+            policy.on_unminimized(start + Duration::from_secs(30)),
+            MemoryAction::None
+        );
+        assert_eq!(policy.next_deadline(), None);
+    }
+
+    #[test]
+    fn minimized_while_paused_parks_and_unminimize_wakes() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        assert_eq!(policy.on_minimized(), MemoryAction::Park);
+        assert_eq!(
+            policy.on_unminimized(start + Duration::from_secs(10)),
+            MemoryAction::Wake
+        );
+        assert_eq!(
+            policy.next_deadline(),
+            Some(start + Duration::from_secs(10) + PAUSE_DEBOUNCE)
+        );
+    }
+
+    #[test]
+    fn page_loaded_while_hidden_parks() {
+        let start = t0();
+        let mut policy = TrimPolicy::new();
+        policy.on_audio_changed(start, true);
+        // Hidden while playing, then a fresh page loads paused semantics:
+        // still playing -> no park from the load itself.
+        policy.on_hidden();
+        assert_eq!(
+            policy.on_page_loaded(start + Duration::from_secs(10)),
+            MemoryAction::None
+        );
+        // Pause-then-load while hidden parks immediately.
+        let mut policy = TrimPolicy::new();
+        policy.on_hidden();
+        assert_eq!(
+            policy.on_page_loaded(start + Duration::from_secs(10)),
+            MemoryAction::None // already parked by on_hidden
+        );
+        assert!(policy.parked());
     }
 }

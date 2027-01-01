@@ -65,6 +65,9 @@ struct Core {
     /// explicitly because `WM_SHOWWINDOW` needs to know whether a show is a
     /// restore (run the wake sequence) or already visible (no-op).
     hidden: Cell<bool>,
+    /// Whether the window is currently minimized. Tracked separately
+    /// from tray-hidden; the policy treats either as "not presentable".
+    minimized: Cell<bool>,
     /// Quit-latch mirror. The authoritative latch lives in `MainWindow`
     /// (`window.rs`); this mirror lets callbacks created before the window
     /// exists (and the WebView2 audio callback) gate timers identically.
@@ -86,6 +89,7 @@ impl Core {
             tray: RefCell::new(None),
             hwnd: Cell::new(HWND::default()),
             hidden: Cell::new(false),
+            minimized: Cell::new(false),
             quit_latched: Cell::new(false),
             window_cell: Rc::new(RefCell::new(None)),
         }
@@ -192,15 +196,16 @@ impl Core {
     }
 
     /// Full AGENTS hide sequence from `WM_CLOSE`: save placement ->
-    /// `ShowWindow(SW_HIDE)` -> `put_IsVisible(FALSE)` ->
-    /// `MemoryUsageTargetLevel(LOW)`. The last three are exactly
-    /// `WebViewHost::hide_to_tray`. Placement is saved first (upstream
-    /// behaviour; must happen while the window is still placed).
+    /// `ShowWindow(SW_HIDE)` -> `put_IsVisible(FALSE)`. Parking is the
+    /// policy's decision afterwards: LOW only when paused (hidden+paused
+    /// parks immediately; hidden while playing stays NORMAL).
+    /// Placement is saved first (upstream behaviour; must happen while
+    /// the window is still placed).
     fn hide_to_tray(&self) {
         let hwnd = self.hwnd();
         logging::log("close_button_hidden");
         config::save_window_state(hwnd, &self.data_dir);
-        self.policy.borrow_mut().on_hidden();
+        let action = self.policy.borrow_mut().on_hidden();
         self.hidden.set(true);
         if self.with_webview(|host| host.hide_to_tray(hwnd)).is_none() {
             // WebView2 not ready/failed: still hide the window so close
@@ -211,6 +216,28 @@ impl Core {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
+        self.apply_action(action);
+        self.rearm_timer();
+    }
+
+    /// Minimize transition: like tray-hide for visibility/policy, but the
+    /// OS owns the window state (no `SW_HIDE`, no placement save).
+    fn on_minimized(&self) {
+        if self.minimized.replace(true) {
+            return;
+        }
+        let action = self.policy.borrow_mut().on_minimized();
+        self.with_webview(|host| host.set_visible(false));
+        self.apply_action(action);
+        self.rearm_timer();
+    }
+
+    /// Un-minimize transition: policy wake first, then visible again.
+    fn on_unminimized(&self) {
+        let action = self.policy.borrow_mut().on_unminimized(Instant::now());
+        self.minimized.set(false);
+        self.apply_action(action);
+        self.with_webview(|host| host.restore_from_minimize());
         self.rearm_timer();
     }
 
@@ -226,6 +253,7 @@ impl Core {
         let action = self.policy.borrow_mut().on_shown(Instant::now());
         self.apply_action(action);
         self.hidden.set(false);
+        self.minimized.set(false);
         if self.with_webview(|host| host.restore(hwnd)).is_none() {
             // SAFETY: same main-window invariant as the hide fallback.
             unsafe {
@@ -269,7 +297,8 @@ impl Core {
     }
 
     fn on_page_loaded(&self) {
-        self.policy.borrow_mut().on_page_loaded(Instant::now());
+        let action = self.policy.borrow_mut().on_page_loaded(Instant::now());
+        self.apply_action(action);
         self.rearm_timer();
     }
 
@@ -399,6 +428,8 @@ pub fn run() -> i32 {
         let shown_core = core.clone();
         let timer_core = core.clone();
         let restore_core = core.clone();
+        let minimized_core = core.clone();
+        let unminimized_core = core.clone();
         let session_core = core.clone();
         let tray_core = core.clone();
         let _ = c; // (single owner below; kept clones are explicit)
@@ -447,6 +478,12 @@ pub fn run() -> i32 {
                     qc.request_quit();
                 }))
             },
+            minimized: Some(Box::new(move |_hwnd: HWND| {
+                minimized_core.on_minimized();
+            })),
+            unminimized: Some(Box::new(move |_hwnd: HWND| {
+                unminimized_core.on_unminimized();
+            })),
         }
     };
 
